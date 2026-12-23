@@ -211,7 +211,13 @@ fn threads() {
     let [b, g] = [&bad, &good].map(|t| t.0.to_str().unwrap());
     let one = run(&["-j1", b]);
     for n in ["0", "2", "7", "64", "1000", "99999999"] {
-        assert_eq!(run(&["-j", n, b]), one);
+        let result = run(&["-j", n, b]);
+        // Where there is no memory for so many, it must say so.
+        if n.len() > 3 && result.2.contains("cannot start threads") {
+            assert_eq!((result.0, result.1.as_str()), (2, ""));
+            continue;
+        }
+        assert_eq!(result, one);
         assert_eq!(run(&["-q", "-j", n, g]), (0, String::new(), String::new()));
     }
 }

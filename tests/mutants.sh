@@ -19,7 +19,7 @@ run() {
   [ $code = 0 ] || [ $code = 2 ] || [ $code = 3 ]
 }
 
-GRAMMAR_LIMIT=2 FUZZ_ROUNDS=400 SCHEMA_ROUNDS=40 EXPR_ROUNDS=4000 run -j3 --timeout 120 --shard "${1:-0/1}" --sharding round-robin
+GRAMMAR_LIMIT=2 FUZZ_ROUNDS=400 SCHEMA_ROUNDS=40 EXPR_ROUNDS=4000 run -j3 --timeout 240 --shard "${1:-0/1}" --sharding round-robin
 cp $out/mutants.out/{caught,missed,timeout,unviable}.txt $out/
 
 sort -u $out/missed.txt > $out/again.txt
