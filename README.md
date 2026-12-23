@@ -141,9 +141,8 @@ limits: every value of each number in the page headers of a small database, of e
 each byte of the file header; all records of up to four bytes, from 13 bytes that mean something there; all ways to
 store some values, in columns of all types; all orders and names of some definitions; every byte of small write-ahead
 logs. And in more than 85 places of the definitions of tables, indexes, views and triggers, all sequences of up to three
-or four words, from some 10 to 40 for each place, and each of SQLite's 147 keywords in 59 places. That makes 350,000 files
-and 6.9 million definitions, and the verdict
-must be that of SQLite each time, apart from a few kinds of damage that SQLite overlooks. For defaults, columns and keys,
+or four words, from some 10 to 40 for each place, and each of SQLite's 147 keywords in 59 places. That makes 345,000 files
+and 7.1 million definitions, and the verdict must be that of SQLite each time, apart from a few kinds of damage that SQLite overlooks. For defaults, columns and keys,
 the meaning is compared, too. When random damage finds a mistake, its whole kind is tested this way. That has found more
 than a dozen further mistakes that millions of random files had missed.
 
@@ -161,7 +160,7 @@ faults. Four of them found about 30 mistakes that all of the above had missed. T
 sound: when the file was opened through a symbolic link, its write-ahead log was ignored, and so was a log that could not
 be read. Others called a sound database corrupt, for example when old programs had written names in another character set
 than UTF-8, or they made the program hang or crash. Three more agents then went over the corrected program with some
-900,000 files, and still found about ten wrong verdicts, nearly all of them for definitions or records that SQLite would
+700,000 files, and still found more than ten wrong verdicts, nearly all of them for definitions or records that SQLite would
 hardly ever write. One of them, a false alarm for common databases, was new: a correction had brought it in. The most
 serious of the others called a database sound at which SQLite stops with an error, because of a generated column with
 broken JSON. All of these are fixed, and tests of their kind belong to the ones above now.
@@ -184,7 +183,7 @@ FUZZ_SEED=42 FUZZ_ROUNDS=20000 SCHEMA_ROUNDS=2000 EXPR_ROUNDS=500000 GRAMMAR_DEP
 
 - "The same verdict" is about sound or corrupt. The messages differ, and with badly damaged files the two programs may
   name different parts of the damage.
-- This program is sometimes stricter: it goes on where SQLite stops looking, for example for unused pages when the
+- This program is sometimes stricter: it goes on where SQLite stops looking, for example at the free pages when the
   first entry of the schema is a view. It also reports value types that the file format reserves, and damage in the
   index of an empty table.
 - The same goes for some things that SQLite never writes, but would read without complaint: a second row in the schema for
