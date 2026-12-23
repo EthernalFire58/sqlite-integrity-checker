@@ -4,6 +4,7 @@ name: Mutation tests
 on:
   workflow_dispatch:
   push:
+    branches: ["**"]
     paths: [.github/workflows/mutants.yml, tests/mutants.sh, .cargo/*]
 permissions:
   contents: read
