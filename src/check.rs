@@ -604,6 +604,10 @@ impl Checker<'_> {
             if !seen.insert((kind == "index", kind == "trigger", lower(&o.name))) {
                 self.report.error(|| format!("{}: defined twice", o.name));
             }
+            // The other way round, it is allowed.
+            if matches!(kind, "table" | "view" | "virtual table") && seen.contains(&(true, false, lower(&o.name))) {
+                self.report.error(|| format!("{}: defined after an index of the same name", o.name));
+            }
             // Triggers have no pages either, but there SQLite accepts any that exists.
             let highest = if kind == "trigger" { i64::from(self.db.pages) } else { 0 };
             if matches!(kind, "view" | "trigger") && !(0..=highest).contains(&o.root) {

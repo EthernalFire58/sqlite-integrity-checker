@@ -2,7 +2,6 @@
 //! that of SQLite each time, in both directions.
 mod common;
 use common::*;
-use rayon::prelude::*;
 use rusqlite::Connection;
 use sqlite_parcheck::check_file;
 
@@ -30,28 +29,6 @@ fn get(b: &[u8], at: usize, n: usize) -> usize {
 
 fn set(b: &mut [u8], at: usize, n: usize, v: usize) {
     b[at..at + n].copy_from_slice(&(v as u64).to_be_bytes()[8 - n..]);
-}
-
-/// The verdicts on some variants of a file; `[n]` counts those that are sound for both.
-fn compare(variants: &[(String, Vec<u8>)]) -> usize {
-    let results: Vec<_> = variants
-        .par_iter()
-        .map(|(what, b)| {
-            let t = Temp::new("variant");
-            std::fs::write(&t.0, b).unwrap();
-            let ours = check_file(&t.0).map(|o| (o.error_count == 0 && !o.incomplete, o.errors));
-            let theirs = sqlite_verdict(&t.0);
-            let ok = ours.as_ref().is_ok_and(|o| o.0);
-            // SQLite overlooks these, although its documentation rules them out.
-            let reserved = |e: &Vec<String>| e.iter().all(|e| e.contains("reserved serial type"));
-            let stricter = ours.as_ref().is_ok_and(|o| !o.0 && reserved(&o.1));
-            let different = ok != (theirs == Ok(vec![])) && !stricter;
-            (ok, different.then(|| format!("{what}: SQLite: {theirs:?}, here: {ours:?}")))
-        })
-        .collect();
-    let wrong: Vec<_> = results.iter().filter_map(|r| r.1.as_ref()).collect();
-    assert!(wrong.is_empty(), "{} of {} differ: {:#?}", wrong.len(), variants.len(), &wrong[..wrong.len().min(12)]);
-    results.iter().filter(|r| r.0).count()
 }
 
 /// Rows of many sizes, some with overflow pages, and gaps where rows were deleted.
