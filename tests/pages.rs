@@ -651,7 +651,15 @@ fn long_values() {
     let ends =
         [")", ", CHECK (length(c) <> 3))", ", d AS (substr(c, 2, 5)) UNIQUE)", ", PRIMARY KEY (b, a)) WITHOUT ROWID"];
     // Text, a number as text, the same with different ends, and blobs.
-    let values = ["printf('%.*c', x * 97, 'x') || x", "printf('%.*c', 990 + x, '1')", "zeroblob(x * 101)", "x", "NULL"];
+    let values = [
+        "printf('%.*c', x * 97, 'x') || x",
+        "printf('%.*c', 990 + x, '1')",
+        "zeroblob(x * 101)",
+        "x",
+        "NULL",
+        "''",
+        "zeroblob(0)",
+    ];
     let mut variants = vec![];
     let mut r = Rng(5);
     for (i, end) in ends.iter().enumerate() {

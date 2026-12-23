@@ -307,7 +307,8 @@ fn every_length() {
         // SQLite may accept the file if only a part of the last page is missing, or report an I/O error.
         let partly = new.len() - 512 < n && n < new.len();
         assert_eq!((v.is_ok(), lacks_pages(&v)), (n < 2 || n == new.len(), partly), "{n} bytes: {v:?}");
-        if !partly {
+        // On Unix, SQLite takes a single byte for an empty file, as it writes one itself on some systems.
+        if !partly && (n != 1 || cfg!(unix)) {
             assert_eq!(v.is_ok(), theirs_or_empty(&new[..n]), "{n} bytes");
         }
     }

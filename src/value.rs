@@ -412,7 +412,8 @@ fn decode<'p, 'a>(
         if t >= 12 {
             let len = usize::try_from((t - 12) / 2).map_err(|_| HDR)?;
             let stored = match left_out.split_first() {
-                Some((&(start, end), rest)) if start == pos => {
+                // An empty value may be at the same place.
+                Some((&(start, end), rest)) if start == pos && len > 0 => {
                     left_out = rest;
                     pos = end;
                     0
@@ -499,14 +500,16 @@ mod tests {
     /// Leaving out big values changes nothing else, however the record is cut into pieces.
     #[test]
     fn left_out() {
-        for sizes in 0..5usize.pow(4) {
+        for sizes in 0..2 * 5usize.pow(4) {
+            // Between the big values, there is either a small one or an empty one.
+            let small = usize::from(sizes < 5usize.pow(4));
             let size = |i: u32| [0, 999, 1000, 1001, 5000][sizes / 5usize.pow(i) % 5];
             let (mut head, mut body) = (vec![], vec![]);
             for i in 0..4 {
                 let t = 2 * size(i) + 12 + (i as usize & 1);
-                head.extend([0x81 + (t >> 14) as u8 - 1, 0x80 | (t >> 7 & 127) as u8, (t & 127) as u8, 1]);
+                head.extend([0x81 + (t >> 14) as u8 - 1, 0x80 | (t >> 7 & 127) as u8, (t & 127) as u8, [12, 1][small]]);
                 body.extend((0..size(i)).map(|n| (n % 251) as u8));
-                body.push(i as u8);
+                body.extend(vec![i as u8; small]);
             }
             head.insert(0, 17);
             let whole = [head, body].concat();
