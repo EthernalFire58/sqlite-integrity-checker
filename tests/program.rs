@@ -61,6 +61,16 @@ fn verdicts() {
     assert_eq!(run(&["-a", p]).0, 0);
     assert_eq!(run(&["--accept-notes", b]).0, 1);
 
+    // A note that leaves no doubt: the last page, cut short, is unused.
+    let cut =
+        database("cut", &format!("{TABLE} CREATE TABLE u(x); INSERT INTO u VALUES (zeroblob(9999)); DROP TABLE u;"));
+    let len = std::fs::metadata(&cut.0).unwrap().len();
+    std::fs::File::options().write(true).open(&cut.0).unwrap().set_len(len - 100).unwrap();
+    let c = cut.0.to_str().unwrap();
+    let (code, out, _) = run(&[c]);
+    assert!(code == 0 && out.contains(": note: the file ends in the middle of its last page"), "{out}");
+    assert_eq!(run(&["-q", c]), (0, String::new(), String::new()));
+
     // The worst of several files counts, in any order.
     assert_eq!([run(&[g, b, g]).0, run(&[b, p]).0, run(&[p, b]).0], [1, 2, 2]);
     let (code, out, err) = run(&["/no/such/file.db", g]);

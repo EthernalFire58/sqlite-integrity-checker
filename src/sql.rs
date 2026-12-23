@@ -168,7 +168,8 @@ fn token(sql: &str, at: &mut usize) -> Option<Option<Tok>> {
     let get = |i: usize| b.get(i).copied().unwrap_or(0);
     let run = |from: usize, f: &dyn Fn(u8) -> bool| b[from..].iter().position(|&c| !f(c)).map_or(b.len(), |n| from + n);
     let (tok, len) = match c {
-        b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' => (None, 1),
+        // A vertical tab is a space only after another one.
+        b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' => (None, run(1, &|c| c == b' ' || (9..14).contains(&c))),
         b'-' if get(1) == b'-' => (None, run(2, &|c| c != b'\n')),
         b'/' if get(1) == b'*' && b.len() > 2 => (None, sql[*at + 2..].find("*/").map_or(b.len(), |n| n + 4)),
         0xef if b.starts_with(b"\xef\xbb\xbf") => (None, 3),
@@ -342,6 +343,7 @@ mod tests {
             ]
         );
         assert_eq!(tokenize("a /* open").toks, [id("a")]);
+        assert_eq!(tokenize("a \x0b\t\x0bb").toks, [id("a"), id("b")]);
         for bad in ["'a", "x'1'", "x'0g'", "1a", "1_", "1__0", "0x", "1.5e", "!", "\x0b", "{", "$", "[a", "1$"] {
             assert_eq!(tokenize(bad).last(), Some(&Tok::Illegal), "{bad}");
         }

@@ -245,6 +245,10 @@ impl<V: Visit> Walk<'_, V> {
         if array_end > content || content > u {
             return Err(format!("invalid header: {cells} cells, content starts at {content}"));
         }
+        // Only the root of an empty tree has no cells, and that of the schema when it is full.
+        if cells == 0 && (depth > 1 || !leaf && no != 1) {
+            return Err("page without cells".into());
+        }
         let page = Page { data, leaf, hdr, cells, content };
         if leaf { self.leaf(no, &page, t) } else { self.inner(no, depth, &page, t) }
     }

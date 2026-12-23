@@ -44,14 +44,76 @@ impl Drop for Temp {
     }
 }
 
+/// Moves one or two of the numbers that describe the b-tree page at `p` a little, or right to where
+/// something else begins or ends, as mistakes at boundaries are the easiest to make and to miss.
+fn shift_field(r: &mut Rng, b: &mut [u8], p: usize, usable: usize) -> bool {
+    let get = |b: &[u8], (at, n): (usize, usize)| b[at..at + n].iter().fold(0, |x, &y| x << 8 | usize::from(y));
+    let h = if p == 0 { 100 } else { p };
+    if p + usable > b.len() || ![2, 5, 10, 13].contains(&b[h]) {
+        return false;
+    }
+    let inner = b[h] < 10;
+    // Offset and size of each number.
+    let mut fields = vec![(h + 1, 2), (h + 1, 2), (h + 3, 2), (h + 5, 2), (h + 5, 2), (h + 7, 1), (h + 7, 1)];
+    let first = h + if inner { 12 } else { 8 };
+    let cells = get(b, (h + 3, 2)).min((p + usable - first) / 2);
+    let content = get(b, (h + 5, 2));
+    for i in [0, 1, cells / 2, cells.saturating_sub(1)] {
+        let ptr = (first + 2 * i, 2);
+        let at = p + get(b, ptr);
+        if i < cells && at + 12 <= p + usable {
+            // The pointer, the child page if there is one, and the sizes at the start of the cell.
+            let sizes = at + if inner { 4 } else { 0 };
+            fields.extend([ptr, ptr, (if inner { at } else { sizes }, if inner { 4 } else { 1 })]);
+            fields.extend((sizes..sizes + 5).map(|k| (k, 1)));
+        }
+    }
+    let mut free = get(b, (h + 1, 2));
+    for _ in 0..3 {
+        if free == 0 || free + 4 > usable {
+            break;
+        }
+        fields.extend([(p + free, 2), (p + free + 2, 2), (p + free + 2, 2)]);
+        free = get(b, (p + free, 2));
+    }
+    if inner {
+        fields.push((h + 8, 4));
+    }
+    let small = r.below(11) as i64 - 5;
+    let one = fields[r.below(fields.len())];
+    let old = get(b, one) as i64;
+    let set = |b: &mut [u8], (at, n): (usize, usize), v: i64| {
+        let v = v.clamp(0, (1 << (8 * n)) - 1);
+        b[at..at + n].copy_from_slice(&v.to_be_bytes()[8 - n..]);
+    };
+    match r.below(6) {
+        0 | 1 => set(b, one, old + small),
+        2 => set(b, one, usable as i64 + small),
+        3 => set(b, one, content as i64 + small),
+        4 => set(b, one, get(b, fields[r.below(fields.len())]) as i64 + small),
+        // Two that may make up for each other.
+        _ => {
+            set(b, one, old + small);
+            let other = fields[r.below(fields.len())];
+            let old = get(b, other) as i64;
+            set(b, other, if r.below(2) == 0 { old - small } else { old + small });
+        }
+    }
+    true
+}
+
 /// Overwrites a few bytes.
 pub fn damage(r: &mut Rng, b: &mut [u8]) {
     let page = match (b[16], b[17]) {
         (0, 1) => 65536,
         (h, l) => usize::from(h) << 8 | usize::from(l),
     };
+    let usable = page - usize::from(b[20]);
     for _ in 0..1 + r.below(3) {
         let p = r.below((b.len() / page).max(1)) * page;
+        if r.below(3) == 0 && shift_field(r, b, p, usable) {
+            continue;
+        }
         // Page headers and cell pointers are the interesting part.
         let at = if r.below(2) == 0 { p + r.below(40) } else { p + r.below(page) };
         // The file header decides whether the file is a database at all; tested elsewhere.

@@ -131,6 +131,9 @@ fn same_verdict_after_damage() {
             let alarm = ours.as_ref().map_or(true, |o| o.error_count > 0 || o.incomplete);
             let mut all = result.lock().unwrap();
             let kind = match (theirs == Ok(vec![]), alarm) {
+                (false, true) if ours.as_ref().is_ok_and(|o| o.error_count == 0) => {
+                    "damaged, here: could not be checked completely"
+                }
                 (false, true) => "damaged for both",
                 (true, false) => "no harm for both",
                 (true, true) => {
