@@ -178,6 +178,124 @@ fn split_free_blocks() {
     assert!(sound > 0 && sound < variants.len(), "{sound} of {}", variants.len());
 }
 
+/// All pages that hold b-trees, apart from the one of the schema.
+fn trees(b: &[u8]) -> Vec<usize> {
+    (PAGE..b.len()).step_by(PAGE).filter(|&p| [2, 5, 10, 13].contains(&b[p]) && get(b, p + 3, 2) > 0).collect()
+}
+
+fn pointers(b: &[u8], p: usize) -> Vec<usize> {
+    let first = p + if b[p] < 10 { 12 } else { 8 };
+    (0..get(b, p + 3, 2)).map(|i| first + 2 * i).collect()
+}
+
+/// Tables without an index, so that nothing but the order can be wrong, and indexes with equal and
+/// with descending keys.
+fn ordered() -> Vec<u8> {
+    file(
+        0,
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b); CREATE TABLE u(a, b); CREATE INDEX i ON u(a DESC, b);
+         CREATE UNIQUE INDEX j ON u(b); CREATE TABLE w(k, v, PRIMARY KEY (k, v)) WITHOUT ROWID;
+         WITH RECURSIVE n(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM n WHERE x < 90)
+           INSERT INTO t SELECT x * 2, zeroblob(x % 40) FROM n;
+         INSERT INTO u SELECT a / 6, 'text' || a FROM t; INSERT INTO w SELECT a / 9, 'text' || a FROM t;",
+    )
+}
+
+/// Entries in the wrong order, on one page and across pages.
+#[test]
+fn order_of_entries() {
+    let b = ordered();
+    let mut variants = vec![("unchanged".into(), b.clone())];
+    for p in trees(&b) {
+        let ptrs = pointers(&b, p);
+        for (i, w) in ptrs.windows(2).enumerate() {
+            // Both entries stay intact; only their places on the page are exchanged.
+            let mut c = b.clone();
+            c.copy_within(w[0]..w[0] + 2, w[1]);
+            c[w[0]..w[0] + 2].copy_from_slice(&b[w[1]..w[1] + 2]);
+            variants.push((format!("page {}, type {}: entries {i} and {} swapped", p / PAGE + 1, b[p], i + 1), c));
+        }
+        for (i, &ptr) in ptrs.iter().enumerate() {
+            // The rowid of a row or the number that separates two pages, both of one byte here.
+            let at = p + get(&b, ptr, 2) + if b[p] == 5 { 4 } else { 1 };
+            if b[p] < 5 || b[p] == 10 || b[at] > 125 {
+                continue;
+            }
+            for v in [0, 1, b[at] - 2, b[at] - 1, b[at] + 1, b[at] + 2, 127] {
+                let mut c = b.clone();
+                c[at] = v;
+                variants.push((format!("page {}, type {}: entry {i}: {} is now {v}", p / PAGE + 1, b[p], b[at]), c));
+            }
+        }
+    }
+    let kinds: std::collections::BTreeSet<u8> = trees(&b).iter().map(|&p| b[p]).collect();
+    assert_eq!(kinds.into_iter().collect::<Vec<_>>(), [2, 5, 10, 13]);
+    let sound = compare(&variants);
+    println!("{} variants, {sound} of them sound", variants.len());
+    assert!(sound > 1 && sound < variants.len() / 2);
+}
+
+/// A tree whose branches have different depths: all rows are there, and in order.
+#[test]
+fn unequal_depth() {
+    let b = ordered();
+    let mut variants = vec![];
+    for p in trees(&b).into_iter().filter(|&p| b[p] == 13) {
+        let ptrs = pointers(&b, p);
+        if get(&b, p + 1, 2) > 0 || ptrs.len() < 2 {
+            continue;
+        }
+        // Each row by itself: its bytes, from its offset to the next used byte.
+        let mut offsets: Vec<usize> = ptrs.iter().map(|&q| get(&b, q, 2)).collect();
+        offsets.sort_unstable();
+        let row = |ptr: usize| {
+            let from = get(&b, ptr, 2);
+            let to = offsets.iter().copied().find(|&o| o > from).unwrap_or(PAGE);
+            b[p + from..p + to].to_vec()
+        };
+        let leaf = |ptrs: &[usize]| {
+            let mut page = vec![0; PAGE];
+            let mut end = PAGE;
+            page[0] = 13;
+            set(&mut page, 3, 2, ptrs.len());
+            for (i, &ptr) in ptrs.iter().enumerate() {
+                let r = row(ptr);
+                end -= r.len();
+                page[end..end + r.len()].copy_from_slice(&r);
+                set(&mut page, 8 + 2 * i, 2, end);
+            }
+            set(&mut page, 5, 2, end);
+            page
+        };
+        let (left, right) = ptrs.split_at(ptrs.len() / 2);
+        let pages = b.len() / PAGE;
+        // The page becomes one with two children, which have its rows.
+        let mut top = vec![0; PAGE];
+        top[0] = 5;
+        set(&mut top, 3, 2, 1);
+        set(&mut top, 5, 2, PAGE - 5);
+        set(&mut top, 8, 4, pages + 2);
+        set(&mut top, 12, 2, PAGE - 5);
+        set(&mut top, PAGE - 5, 4, pages + 1);
+        top[PAGE - 1] = b[p + get(&b, left[left.len() - 1], 2) + 1];
+        if top[PAGE - 1] > 127 {
+            continue;
+        }
+        let mut c = b.clone();
+        c[p..p + PAGE].copy_from_slice(&top);
+        c.extend(leaf(left));
+        c.extend(leaf(right));
+        set(&mut c, 28, 4, pages + 2);
+        variants.push((format!("page {} has children", p / PAGE + 1), c));
+        // The same rows on a single rewritten page are fine.
+        let mut c = b.clone();
+        c[p..p + PAGE].copy_from_slice(&leaf(&ptrs));
+        variants.push((format!("page {} rewritten", p / PAGE + 1), c));
+    }
+    assert!(variants.len() > 6);
+    assert_eq!(compare(&variants), variants.len() / 2);
+}
+
 /// The pointer map, the list of unused pages, and the header of the file.
 #[test]
 fn every_byte_of_maps() {
