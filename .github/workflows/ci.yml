@@ -64,4 +64,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y gcc-multilib
       - run: rustup toolchain install 1.89 --profile minimal --target i686-unknown-linux-gnu
       - run: cargo +1.89 test --release
+      # Without SSE2, SQLite's own results depend on how the compiler rounds floating-point numbers.
       - run: cargo +1.89 test --release --target i686-unknown-linux-gnu
+        env:
+          CFLAGS_i686_unknown_linux_gnu: -msse2 -mfpmath=sse

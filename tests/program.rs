@@ -80,10 +80,15 @@ fn options() {
         (&["-j"], "-j needs a number"),
         (&["-jx", "f"], "needs a number"),
         (&["-m", "many", "f"], "-m needs a number"),
-        (&["--", "-q"], "-q: cannot check"),
         (&["-"], "-: cannot check"),
     ] {
         let (code, _, err) = run(args);
         assert!(code == 2 && err.contains(why), "{args:?}: {err}");
     }
+    // After "--", everything is a file.
+    let names = ["-h", "--help", "-V", "--version", "-a", "-q", "-j", "--threads", "-m", "-j2", "-m2", "-x", "--"];
+    let (code, out, err) = run(&[&["--"][..], &names].concat());
+    assert!(code == 2 && out.is_empty(), "{out}");
+    let files: Vec<_> = err.lines().map(|l| l.split_once(": cannot check: ").unwrap().0).collect();
+    assert_eq!(files, names);
 }
