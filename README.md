@@ -8,12 +8,13 @@ SQLite takes 5 to 8 seconds.
 - **The same verdict as SQLite**, and an honest "I could not check this" where it has none. This is tested against
   SQLite itself on [34,000 databases made by SQLite's own developers](#how-do-i-know-it-works).
 - **Safe Rust.** No `unsafe` in its code; the compiler enforces that (`unsafe_code = "forbid"`).
-- **One small program**, without SQLite or any other library to install. Linux, macOS and Windows.
+- **One small program** that needs neither SQLite nor anything else to be installed. Linux, macOS and Windows.
 
 ## Install
 
-Download the program for your system from the [releases page](https://github.com/EthernalFire58/sqlite-integrity-checker/releases),
-or build it with [Rust](https://rustup.rs):
+Download the program for your system from the [releases page](https://github.com/EthernalFire58/sqlite-integrity-checker/releases).
+On Linux, it needs glibc 2.34 or newer, which most systems since 2022 have (Ubuntu 22.04, Debian 12, RHEL 9).
+Or build it with [Rust](https://rustup.rs) 1.89 or newer:
 
 ```
 cargo install --git https://github.com/EthernalFire58/sqlite-integrity-checker
@@ -35,14 +36,16 @@ my.db: CORRUPT, 2 errors
 |---|---|
 | `-q`, `--quiet` | print only problems |
 | `-a`, `--accept-notes` | exit with 0 even if something could not be checked |
-| `-m N`, `--max-errors N` | errors to print per file (default: 100) |
-| `-j N`, `--threads N` | number of threads (default: 4 per core, as some wait for the disk) |
+| `-m N`, `--max-errors N` | errors to print per file (default: 100, at most 10,000) |
+| `-j N`, `--threads N` | number of threads (default: 4 per core, as some wait for the disk, but at most 64) |
 
 | Exit status | Meaning |
 |---|---|
 | 0 | everything was checked, and no corruption was found |
 | 1 | corruption was found |
 | 2 | no verdict: a file could not be checked, or only in part, or it changed meanwhile |
+
+With several files, it is the highest of these.
 
 Do not run it while another program writes to the database. It does not lock the file; if it notices a change, it says
 that the result is not reliable. Corruption found? SQLite's
@@ -87,9 +90,13 @@ If any of this occurs in a database, the output has a `note:` that says so, and 
   `nullif`, `substr`, `typeof`, `upper` and `likely`, or that turn floating-point numbers into text
 - Functions and collations that an application defined. SQLite's command line cannot check those either.
 - Text with NUL characters in columns where that matters
+- Defaults and expressions with numbers that not every version of SQLite rounds the same way: integers beyond 64 bits,
+  and floating-point numbers with many digits or large exponents, such as `1e10`
+- Generated columns that depend on each other in chains of more than 1,000, or in more than 10,000 steps
+- A last page that is cut off in the middle
 
 Refused: encrypted databases, and files with an unfinished transaction (a "hot journal"), which SQLite has to roll back
-first.
+first, and an empty file with a write-ahead log next to it, which SQLite would delete.
 
 Indexes are compared by the sum of a 64-bit hash per row. That a difference goes unnoticed is possible in theory
 only, with odds of about 1 in 2<sup>64</sup>. The hash does not protect against someone who crafts a file to deceive
@@ -130,8 +137,9 @@ expressions, half of them broken: they must be accepted by both or by none, and 
 limits: every value of each number in the page headers of a small database, of each byte at the start of a cell, and of
 each byte of the file header; all records of up to four bytes, from 13 bytes that mean something there; all ways to
 store some values, in columns of all types; all orders and names of some definitions; every byte of small write-ahead
-logs. And in more than 80 places of the definitions of tables, indexes, views and triggers, all sequences of up to three
-or four words, from some 10 to 40 for each place. That makes 289,000 files and 6.3 million definitions, and the verdict
+logs. And in more than 85 places of the definitions of tables, indexes, views and triggers, all sequences of up to three
+or four words, from some 10 to 40 for each place, and each of SQLite's 147 keywords in 59 places. That makes 350,000 files
+and 6.9 million definitions, and the verdict
 must be that of SQLite each time, apart from a few kinds of damage that SQLite overlooks. For defaults, columns and keys,
 the meaning is compared, too. When random damage finds a mistake, its whole kind is tested this way. That has found more
 than a dozen further mistakes that millions of random files had missed.
@@ -144,6 +152,13 @@ remove a check that is made elsewhere as well. Some were real gaps, though, and 
 [results](https://github.com/EthernalFire58/sqlite-integrity-checker/actions/workflows/mutants.yml) list every change that
 went unnoticed.
 
+**6. An independent hunt.** Tests written by the author of a program share the author's blind spots. So before the first
+release, four AI agents that had not written the code each tried to find files on which the two programs disagree. They
+found about 30 mistakes that all of the above had missed. The worst ones called a damaged database sound: when the file
+was opened through a symbolic link, its write-ahead log was ignored, and so was a log that could not be read. Others
+called a sound database corrupt, for example when old programs had written names in another character set than UTF-8, or
+they made the program hang or crash. All of them are fixed, and tests of their kind belong to the ones above now.
+
 These tests have found many mistakes while this program was written, and all that were found are fixed. No test can prove
 that none are left. If you find a database where SQLite and this program disagree, please
 [open an issue](https://github.com/EthernalFire58/sqlite-integrity-checker/issues).
@@ -151,7 +166,7 @@ that none are left. If you find a database where SQLite and this program disagre
 To run them yourself:
 
 ```
-cargo test --release                          # one or two minutes
+cargo test --release                          # some 5 minutes
 tests/sqlite_suite/run.sh                     # 5 minutes, needs git, a C compiler and tcl-dev
 cargo test --release --test sound -- --ignored        # databases over 1 GiB
 tests/mutants.sh                              # hours, needs cargo-mutants
@@ -165,6 +180,9 @@ FUZZ_SEED=42 FUZZ_ROUNDS=20000 SCHEMA_ROUNDS=2000 EXPR_ROUNDS=500000 GRAMMAR_DEP
 - This program is sometimes stricter: it goes on where SQLite stops looking, for example for unused pages when the
   first entry of the schema is a view. It also reports value types that the file format reserves, and damage in the
   index of an empty table.
+- The same goes for a second row in the schema for one automatic index, which only editing the schema by hand can cause.
+- SQLite skips the `CHECK` constraints if it opens the database read-only, as in `sqlite3 -readonly`. This program
+  checks them.
 - The reference is SQLite 3.55.0.
 
 ## License
