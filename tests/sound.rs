@@ -169,3 +169,13 @@ fn large_plain() {
 fn large_auto_vacuum() {
     beyond_lock_page("largeav", "PRAGMA page_size=1024; PRAGMA auto_vacuum=INCREMENTAL");
 }
+
+/// Many checks at once, from threads of rayon with a small stack.
+#[test]
+fn nested_parallelism() {
+    use rayon::prelude::*;
+    let t = build("nested", schemas()[0].1, 5, 50);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(8).stack_size(256 << 10).build().unwrap();
+    let ok = pool.install(|| (0..5000).into_par_iter().filter(|_| check_file(&t.0).unwrap().errors.is_empty()).count());
+    assert_eq!(ok, 5000);
+}

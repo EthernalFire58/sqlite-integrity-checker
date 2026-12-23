@@ -588,9 +588,7 @@ struct Checker<'a> {
 }
 
 pub fn check(db: &Db, report: &Report) -> Stats {
-    let c = Checker { db, report, sound: AtomicBool::new(true) };
-    // The caller's thread could have a small stack.
-    rayon::scope(|_| c.run())
+    Checker { db, report, sound: AtomicBool::new(true) }.run()
 }
 
 impl Checker<'_> {

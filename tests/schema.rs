@@ -344,3 +344,45 @@ fn rows_of_the_schema() {
     println!("{} variants, {sound} of them sound", variants.len());
     assert!(sound > 100 && sound < variants.len() / 2);
 }
+
+/// Each character of some definitions replaced by others, some of them only half of one.
+#[test]
+fn damaged_characters() {
+    let sql = [
+        "CREATE TABLE \"t\"(a TEXT DEFAULT 'x' /* c */, [b] INT CHECK (b < 9))",
+        "CREATE INDEX i ON t(a, b)",
+        "CREATE VIEW v AS SELECT 'y' AS \"q\" FROM t",
+    ];
+    let mut variants = vec![];
+    for (enc, wide) in [("UTF-8", 0), ("UTF-16le", 1), ("UTF-16be", 2)] {
+        let b = file(&format!("PRAGMA encoding = '{enc}'; {}; INSERT INTO t VALUES ('x', 1)", sql.join("; ")));
+        let text = |s: &str| -> Vec<u8> {
+            match wide {
+                0 => s.bytes().collect(),
+                1 => s.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                _ => s.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+            }
+        };
+        for definition in sql.map(text) {
+            let at = b.windows(definition.len()).position(|w| w == definition).unwrap();
+            for i in (at..at + definition.len()).step_by(if wide == 0 { 1 } else { 2 }) {
+                if wide == 0 {
+                    for v in (0..=0x2f).chain([0x3b, 0x5b, 0x60, 0x7f, 0x80, 0xc3, 0xed, 0xef, 0xff]) {
+                        let mut c = b.clone();
+                        c[i] = v;
+                        variants.push((format!("{enc}: byte {i} is {v:#x}"), c));
+                    }
+                    continue;
+                }
+                for v in [0u16, 0x27, 0x100, 0xd800, 0xd839, 0xdbff, 0xdc00, 0xdc27, 0xdfff, 0xfeff, 0xfffe, 0xffff] {
+                    let mut c = b.clone();
+                    c[i..i + 2].copy_from_slice(&if wide == 1 { v.to_le_bytes() } else { v.to_be_bytes() });
+                    variants.push((format!("{enc}: character at {i} is {v:#x}"), c));
+                }
+            }
+        }
+    }
+    let sound = compare(&variants);
+    println!("{} variants, {sound} of them sound", variants.len());
+    assert!(sound > 500 && sound < variants.len() * 3 / 4);
+}

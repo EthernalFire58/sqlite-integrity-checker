@@ -241,7 +241,7 @@ fn triggers() {
 }
 
 /// Expressions and queries of great depth: SQLite refuses them at some point, and so must we, and
-/// before the stack is full. The program has 8 MiB for each thread, and a library may have 2.
+/// before the stack is full. All threads have `STACK` bytes.
 #[test]
 fn depth() {
     // What is repeated on the left, the middle, what is repeated on the right.
@@ -313,11 +313,9 @@ fn depth() {
             let sql = format!("CREATE VIEW w AS SELECT {e}");
             let theirs = c.prepare(&sql).map(|_| ()).map_err(|e| e.to_string());
             let run = || {
-                // With room for debug builds.
-                let size = if cfg!(debug_assertions) { 32 } else { 2 } << 20;
                 std::thread::scope(|s| {
                     let ours = || (view(&sql), table(&format!("CREATE TABLE t(a CHECK ({e}))")));
-                    std::thread::Builder::new().stack_size(size).spawn_scoped(s, ours).unwrap().join().unwrap()
+                    std::thread::Builder::new().stack_size(crate::STACK).spawn_scoped(s, ours).unwrap().join().unwrap()
                 })
             };
             let (view, table) = run();

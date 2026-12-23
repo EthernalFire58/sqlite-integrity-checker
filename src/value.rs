@@ -12,15 +12,27 @@ pub enum Encoding {
 }
 
 impl Encoding {
+    /// The text in UTF-8, as SQLite converts it. Half a surrogate pair takes whatever follows as the
+    /// other half, and stays invalid at the end of the text.
     pub fn decode<'a>(self, b: &'a [u8]) -> Cow<'a, [u8]> {
         let unit: fn([u8; 2]) -> u16 = match self {
             Encoding::Utf8 => return Cow::Borrowed(b),
             Encoding::Utf16le => u16::from_le_bytes,
             Encoding::Utf16be => u16::from_be_bytes,
         };
-        let units = b.as_chunks::<2>().0.iter().map(|&c| unit(c));
-        let s: String = char::decode_utf16(units).map(|r| r.unwrap_or('\u{fffd}')).collect();
-        Cow::Owned(s.into_bytes())
+        let mut units = b.as_chunks::<2>().0.iter().map(|&c| u32::from(unit(c)));
+        let mut out = Vec::with_capacity(b.len());
+        while let Some(c) = units.next() {
+            let c = match (c, units.len()) {
+                (0xd800..0xe000, 1..) => 0x10000 + ((c & 0x3ff) << 10) + (units.next().unwrap_or(0) & 0x3ff),
+                _ => c,
+            };
+            match char::from_u32(c) {
+                Some(c) => out.extend(c.encode_utf8(&mut [0; 4]).bytes()),
+                None => out.extend([0xe0 | (c >> 12) as u8, 0x80 | (c >> 6 & 0x3f) as u8, 0x80 | (c & 0x3f) as u8]),
+            }
+        }
+        Cow::Owned(out)
     }
 
     pub fn encode(self, s: &str) -> Vec<u8> {
@@ -363,6 +375,35 @@ mod tests {
     }
 
     /// All short texts from the characters that numbers have, and some very long ones.
+    /// All texts of up to four units, many of them invalid.
+    #[test]
+    fn utf16_equals_sqlite() {
+        const UNITS: [u16; 13] =
+            [0x27, 0x61, 0x20, 0xe9, 0x7ff, 0x800, 0xd7ff, 0xd800, 0xd839, 0xdbff, 0xdc00, 0xdfff, 0xffff];
+        for (enc, name) in [(Encoding::Utf16le, "UTF-16le"), (Encoding::Utf16be, "UTF-16be")] {
+            let c = rusqlite::Connection::open_in_memory().unwrap();
+            c.execute_batch(&format!("PRAGMA encoding = '{name}'")).unwrap();
+            let mut q = c.prepare("SELECT CAST(?1 AS TEXT)").unwrap();
+            for n in 0..=4 {
+                for mut i in 0..UNITS.len().pow(n) {
+                    let mut b = vec![];
+                    for _ in 0..n {
+                        let u = UNITS[i % UNITS.len()];
+                        b.extend(if enc == Encoding::Utf16le { u.to_le_bytes() } else { u.to_be_bytes() });
+                        i /= UNITS.len();
+                    }
+                    let mut rows = q.query([&b]).unwrap();
+                    let row = rows.next().unwrap().unwrap();
+                    let theirs = match row.get_ref_unwrap(0) {
+                        rusqlite::types::ValueRef::Text(t) => t,
+                        v => panic!("{v:?}"),
+                    };
+                    assert_eq!(enc.decode(&b), theirs, "{name} {b:02x?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn numeric_text_equals_sqlite() {
         let c = rusqlite::Connection::open_in_memory().unwrap();

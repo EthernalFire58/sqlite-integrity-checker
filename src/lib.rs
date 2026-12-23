@@ -16,6 +16,23 @@ mod value;
 
 pub use check::Stats;
 use std::path::Path;
+use std::sync::OnceLock;
+
+/// Room for expressions as high as SQLite allows, and more for builds without optimization.
+const STACK: usize = if cfg!(debug_assertions) { 32 << 20 } else { 8 << 20 };
+
+static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+
+/// Starts the threads, some for each core if `threads` is 0. Without this, the first check does it.
+pub fn start(threads: usize) -> Result<(), String> {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    // More threads than cores, as many of them wait for the disk.
+    let threads = if threads == 0 { cores.max((4 * cores).min(64)) } else { threads };
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(STACK).build();
+    // If they have been started already, those stay.
+    let _ = POOL.set(pool.map_err(|e| format!("cannot start threads: {e}"))?);
+    Ok(())
+}
 
 pub struct Outcome {
     /// Sorted; at most 10,000 are kept.
@@ -33,6 +50,23 @@ pub struct Outcome {
 
 /// Checks one database. `Err` means it could not be checked at all.
 pub fn check_file(path: &Path) -> Result<Outcome, String> {
+    if POOL.get().is_none() {
+        start(0)?;
+    }
+    // Not `install`: a caller that uses rayon, too, would begin more and more checks while it waits
+    // for this one, until its stack is full.
+    let (send, result) = std::sync::mpsc::channel();
+    let path = path.to_path_buf();
+    POOL.get().ok_or("no threads")?.spawn(move || {
+        let _ = send.send(std::panic::catch_unwind(|| check_here(&path)));
+    });
+    match result.recv().map_err(|e| e.to_string())? {
+        Ok(outcome) => outcome,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+fn check_here(path: &Path) -> Result<Outcome, String> {
     let report = report::Report::default();
     let (stats, pages, changed) = match pager::Db::open(path)? {
         None => (Stats::default(), 0, false),

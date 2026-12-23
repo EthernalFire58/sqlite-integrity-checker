@@ -477,6 +477,50 @@ fn order_of_stored_values() {
     assert!(sound > 500 && sound < variants.len() * 2 / 3);
 }
 
+/// The order of two texts, many of them invalid, in every encoding and with every collation.
+#[test]
+fn order_of_texts() {
+    let mut variants = vec![];
+    for enc in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        // Units of text; the last are invalid in most places.
+        let units: Vec<Vec<u8>> = match enc {
+            "UTF-8" => [&b"a"[..], b"B", b" ", b"\xc3\xa9", b"\xff", b"\xc3"].map(<[u8]>::to_vec).to_vec(),
+            _ => [0x61u16, 0x42, 0x20, 0xe9, 0xd839, 0xdc42]
+                .map(|u| if enc == "UTF-16le" { u.to_le_bytes() } else { u.to_be_bytes() }.to_vec())
+                .to_vec(),
+        };
+        let mut texts = vec![vec![]];
+        texts.extend(units.iter().cloned());
+        texts.extend(units.iter().flat_map(|a| units.iter().map(|b| [&a[..], b].concat())));
+        // Half a unit.
+        texts.extend([vec![b'a'], vec![b'a', 0, b'b'], vec![0, b'a', 0]]);
+        texts.dedup();
+        for coll in ["BINARY", "NOCASE", "RTRIM"] {
+            let b = file(
+                0,
+                &format!(
+                    "PRAGMA encoding = '{enc}'; CREATE TABLE t(a COLLATE {coll}); CREATE UNIQUE INDEX i ON t(a);
+                     INSERT INTO t VALUES (1), (2)"
+                ),
+            );
+            let stored = |t: &Vec<u8>| (13 + 2 * t.len() as u8, t.clone());
+            let (one, two) = ((9, vec![]), (1, vec![2]));
+            for v in &texts {
+                for w in &texts {
+                    let (a, c) = (stored(v), stored(w));
+                    let table = leaf(13, &[(&[1], &[&a]), (&[2], &[&c])]);
+                    let index = leaf(10, &[(&[], &[&a, &one]), (&[], &[&c, &two])]);
+                    variants
+                        .push((format!("{enc} {coll}: {v:02x?} < {w:02x?}"), [&b[..PAGE], &table, &index].concat()));
+                }
+            }
+        }
+    }
+    let sound = compare(&variants);
+    println!("{} variants, {sound} of them sound", variants.len());
+    assert!(sound > 3000 && sound < variants.len() * 2 / 3);
+}
+
 /// Every stored form in columns with every kind of restriction.
 #[test]
 fn stored_values_and_types() {
