@@ -108,8 +108,8 @@ collection of damaged databases that its developers keep from fuzzing. Then it c
 |---|---|---|
 | damaged | damaged | 15,840 |
 | damaged | could not be checked completely | 1,243 |
-| sound | sound | 12,406 |
-| sound | could not be checked completely | 99 |
+| sound | sound | 12,407 |
+| sound | could not be checked completely | 98 |
 | sound | virtual tables not checked | 5,027 |
 | sound | an unused page, which SQLite's tests had set aside for locks | 37 |
 | | **Differ** | **0** |
@@ -119,16 +119,30 @@ about 5 minutes and runs on GitHub for every change to this repository, where yo
 [its output](https://github.com/EthernalFire58/sqlite-integrity-checker/actions).
 
 **2. Random damage.** The sound ones among these databases get random bytes overwritten, or letters of their definitions
-replaced, and both programs judge them again. In two runs with 229,900 such files,
-SQLite found 116,701 damaged. This program called 84,259 of them damaged and 32,442 not completely checked, and none
-sound. It also reported 1,241 files that SQLite accepts, mostly for pages that nothing uses.
+replaced, and both programs judge them again. 6 runs of the current version made 1,379,520 such files. SQLite
+found 702,921 of them damaged. This program called 507,410 of those damaged and 195,511 not completely checked,
+and none sound. It also reported 6,896 files that SQLite accepts, many of them for pages that nothing uses.
 
 **3. Random databases.** Tables, indexes, constraints and data made up at random, sound and damaged. Also random SQL
 expressions, half of them broken: they must be accepted by both or by none, and have the same value in both.
 
-**4. Every value.** For typical pages of a small database, each number in the page header and each byte at the start of
-a cell gets every possible value, one after the other, and so does each byte of the file header. Some 80,000 files, and
-the verdict must be that of SQLite each time, apart from a few kinds of damage that SQLite overlooks.
+**4. All combinations.** Chance rarely hits the one value that matters. So these tests leave nothing out within some
+limits: every value of each number in the page headers of a small database, of each byte at the start of a cell, and of
+each byte of the file header; all records of up to four bytes, from 13 bytes that mean something there; all ways to
+store some values, in columns of all types; all orders and names of some definitions; every byte of small write-ahead
+logs. And in more than 80 places of the definitions of tables, indexes, views and triggers, all sequences of up to three
+or four words, from some 10 to 40 for each place. That makes 289,000 files and 6.3 million definitions, and the verdict
+must be that of SQLite each time, apart from a few kinds of damage that SQLite overlooks. For defaults, columns and keys,
+the meaning is compared, too. When random damage finds a mistake, its whole kind is tested this way. That has found more
+than a dozen further mistakes that millions of random files had missed.
+
+**5. Tests of the tests.** Would the tests notice if the program were wrong? [`tests/mutants.sh`](tests/mutants.sh) breaks
+the program in some 2,000 ways, one at a time, such as a `<` that becomes `<=`, and runs the tests each time. In the last
+complete run, of an earlier version, they noticed 1,770 of 2,003 changes, 144 more made the program run forever or far
+too long, and 89 went unnoticed. Most of the 89 make no difference to the result: they only change the speed, or
+remove a check that is made elsewhere as well. Some were real gaps, though, and closing them uncovered further mistakes. The
+[results](https://github.com/EthernalFire58/sqlite-integrity-checker/actions/workflows/mutants.yml) list every change that
+went unnoticed.
 
 These tests have found many mistakes while this program was written, and all that were found are fixed. No test can prove
 that none are left. If you find a database where SQLite and this program disagree, please
@@ -137,10 +151,11 @@ that none are left. If you find a database where SQLite and this program disagre
 To run them yourself:
 
 ```
-cargo test --release                          # a few seconds
+cargo test --release                          # one or two minutes
 tests/sqlite_suite/run.sh                     # 5 minutes, needs git, a C compiler and tcl-dev
 cargo test --release --test sound -- --ignored        # databases over 1 GiB
-FUZZ_SEED=42 FUZZ_ROUNDS=20000 SCHEMA_ROUNDS=2000 EXPR_ROUNDS=500000 cargo test --release
+tests/mutants.sh                              # hours, needs cargo-mutants
+FUZZ_SEED=42 FUZZ_ROUNDS=20000 SCHEMA_ROUNDS=2000 EXPR_ROUNDS=500000 GRAMMAR_DEPTH=4 cargo test --release
 ```
 
 ## Limits of the comparison
