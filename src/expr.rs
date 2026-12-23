@@ -107,10 +107,14 @@ pub enum Ast {
     Call(String, Vec<Ast>, bool),
 }
 
-/// The limit of SQLite for the height of an expression.
+/// The limit of SQLite for the arguments of a function.
+const MAX_ARGS: usize = 1000;
+/// Its limit for the columns of a table or an index, and for some other lists.
+pub const MAX_COLUMNS: usize = 2000;
+/// Its limit for the height of an expression.
 const HEIGHT: u32 = 1000;
 /// Its limit for what is nested depends on the version and the kind. This is less than any.
-const NESTING: u32 = 250;
+pub const NESTING: u32 = 250;
 
 /// Binding strength, from SQLite's grammar.
 mod prec {
@@ -155,9 +159,17 @@ impl Ast {
         let sign = [("-", Un::Neg), ("+", Un::Plus)].into_iter().find(|(s, _)| c.sym(s));
         let term = Ast::term(c)?;
         Some(match sign {
-            Some((_, op)) => Ast::Un(op, Box::new(term)),
+            Some((_, op)) => Ast::signed(op, term),
             None => term,
         })
+    }
+
+    /// SQLite drops a plus that follows another sign.
+    fn signed(op: Un, a: Ast) -> Ast {
+        match a {
+            Ast::Un(Un::Plus, a) if op != Un::BitNot => Ast::Un(op, a),
+            a => Ast::Un(op, Box::new(a)),
+        }
     }
 
     fn term(c: &mut Cur) -> Option<Ast> {
@@ -171,7 +183,9 @@ impl Ast {
             _ => return None,
         };
         c.i += 1;
-        Some(a)
+        // SQLite does not see at once that 0_0 is zero, and neither that +0 is.
+        let hidden = matches!(a, Ast::Num(_)) && c.text(c.i - 1).contains('_');
+        Some(if hidden { Ast::Un(Un::Plus, Box::new(a)) } else { a })
     }
 
     /// Parses operators that bind at least as strongly as `min`. With `no_and`, a top-level
@@ -233,6 +247,9 @@ impl Ast {
                 c.i += 1;
                 let rhs = Ast::expr(c, p + 1, false, depth)?;
                 lhs = Ast::Bin(op, Box::new(lhs), Box::new(rhs));
+                if let Some(v) = lhs.folded() {
+                    (lhs, height, c.high) = (v, 0, 0);
+                }
                 continue;
             }
             if t.is_kw("collate") {
@@ -289,6 +306,11 @@ impl Ast {
                         Ast::Rare
                     } else {
                         let list = Ast::list(c, depth)?;
+                        // Rows are compared with rows of the same size, or with a query.
+                        if let (Ast::Vector(l), false) = (&lhs, matches!(list[..], [] | [Ast::Query])) {
+                            let fits = |r: &Ast| matches!(r, Ast::Vector(r) if r.len() == l.len());
+                            list.iter().all(fits).then_some(())?;
+                        }
                         not(Ast::In(Box::new(lhs), list), negated)
                     }
                 }
@@ -300,6 +322,9 @@ impl Ast {
                     not(Ast::Call(name.to_string(), args, false), negated)
                 }
             };
+            if let Some(v) = lhs.folded() {
+                (lhs, height, c.high, more) = (v, 0, 0, 1);
+            }
         }
         c.high = before.max(height);
         Some(lhs)
@@ -332,7 +357,7 @@ impl Ast {
         let t = c.next()?;
         for (s, op) in [("-", Un::Neg), ("+", Un::Plus), ("~", Un::BitNot)] {
             if t.is_sym(s) {
-                return Some(Ast::Un(op, Box::new(Ast::expr(c, prec::UNARY, false, depth)?)));
+                return Some(Ast::signed(op, Ast::expr(c, prec::UNARY, false, depth)?));
             }
         }
         if t.is_kw("not") {
@@ -409,13 +434,16 @@ impl Ast {
             }
             if c.kw("order") {
                 c.need(&["by"])?;
-                query::sort_list(c, depth)?;
+                (query::sort_list(c, depth)? <= MAX_COLUMNS).then_some(())?;
                 ordered = !empty;
                 special = true;
             }
             c.need_sym(")")?;
         }
         special |= query::filter_over(c, distinct, ordered, depth)?;
+        if args.len() > MAX_ARGS {
+            return None;
+        }
         Some(Ast::Call(name.clone(), args, special))
     }
 
@@ -526,8 +554,26 @@ fn as_bool(name: &str, q: Quote) -> Option<bool> {
     if is("true") { Some(true) } else { is("false").then_some(false) }
 }
 
+fn is_hex(n: &str) -> bool {
+    n.starts_with("0x") || n.starts_with("0X")
+}
+
+fn is_integer(n: &str) -> bool {
+    is_hex(n) || n.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// The default that is written as this integer, perhaps one that is too large.
+fn whole(n: &str, aff: Affinity, enc: Encoding) -> Result<Val<'static>, Unsure> {
+    let v = match n.parse() {
+        Ok(i) => Val::Int(i),
+        Err(_) => Val::Text(Cow::Owned(enc.encode(n))),
+    };
+    let aff = if aff == Affinity::Blob { Affinity::Numeric } else { aff };
+    apply_affinity(v, aff, enc)
+}
+
 fn number(n: &str, neg: bool) -> Option<Val<'static>> {
-    if let Some(hex) = n.strip_prefix("0x").or(n.strip_prefix("0X")) {
+    if let Some(hex) = n.get(2..).filter(|_| is_hex(n)) {
         let v = u64::from_str_radix(hex, 16).ok()? as i64;
         return if neg { v.checked_neg() } else { Some(v) }.map(Val::Int);
     }
@@ -660,7 +706,7 @@ impl Ast {
         Some(match self {
             Ast::Null | Ast::Str(_) | Ast::Blob(_) | Ast::Num(_) => match self.literal(s.enc) {
                 Some(v) => Expr::Val(v),
-                None if matches!(self, Ast::Num(n) if n.starts_with("0x") || n.starts_with("0X")) => return None,
+                None if matches!(self, Ast::Num(n) if is_hex(n)) => return None,
                 None => Expr::Opaque(None, vec![]),
             },
             Ast::Now => return (s.place == Place::Check).then_some(Expr::Opaque(None, vec![])),
@@ -678,13 +724,10 @@ impl Ast {
                 (Un::Neg, Some(v)) => Expr::Val(v),
                 _ => Expr::Un(*op, sub(a)?),
             },
-            Ast::Bin(Bin::And, ..) if self.is_false() => Expr::Val(Val::Int(0)),
             Ast::Bin(Bin::Cmp(_), a, b) if a.is_vector() || b.is_vector() => {
                 return s.vectors(&[a, b]);
             }
             Ast::Between(v) if v.iter().any(Ast::is_vector) => return s.vectors(&[&v[0], &v[1], &v[2]]),
-            // SQLite drops the left side unseen, unless a function is called there.
-            Ast::In(a, list) if list.is_empty() && !a.calls() => Expr::Val(Val::Int(0)),
             Ast::Bin(Bin::Cmp(op), a, b) => {
                 let a = sub(a)?;
                 if let (Cmp::Is | Cmp::IsNot, Ast::Name(n, q)) = (op, b.without_hints())
@@ -791,16 +834,58 @@ impl Ast {
         }
     }
 
-    /// Whether SQLite takes this for false while parsing, and drops the other side of an AND unseen.
-    fn is_false(&self) -> bool {
-        match self {
-            Ast::Num(n) => matches!(number(n, false), Some(Val::Int(0))),
-            Ast::In(a, list) => list.is_empty() && !a.calls(),
-            Ast::IsNull(a) => a.is_value(),
-            Ast::Bin(Bin::Cmp(Cmp::Is), a, b) => **b == Ast::Null && a.is_value(),
-            Ast::Bin(Bin::And, a, b) => (a.is_false() || b.is_false()) && !a.calls() && !b.calls(),
-            _ => false,
-        }
+    /// While parsing, SQLite replaces some expressions by 0 or 1, and never looks into them again.
+    fn folded(&self) -> Option<Ast> {
+        let zero = |a: &Ast| matches!(a, Ast::Num(n) if matches!(number(n, false), Some(Val::Int(0))));
+        let value = match self {
+            Ast::Bin(Bin::And, a, b) if (zero(a) || zero(b)) && !a.calls() && !b.calls() => false,
+            Ast::In(a, list) if list.is_empty() && !a.calls() => false,
+            Ast::IsNull(a) if a.is_value() => false,
+            Ast::Bin(Bin::Cmp(op @ (Cmp::Is | Cmp::IsNot)), a, b) if **b == Ast::Null && a.is_value() => {
+                *op == Cmp::IsNot
+            }
+            // Only called for NOT NULL and NOT IN, not for NOT at the beginning.
+            Ast::Un(Un::Not, a) if matches!(**a, Ast::IsNull(_) | Ast::In(..)) => {
+                return a.folded().map(|_| Ast::Num("1".into()));
+            }
+            _ => return None,
+        };
+        Some(Ast::Num(u8::from(value).to_string()))
+    }
+
+    /// What a column holds in rows that are older than the column: its default, but only if that is
+    /// as simple as SQLite wants it there. `None` means that it is not, and the value is NULL.
+    pub fn default_value(&self, aff: Affinity, enc: Encoding) -> Result<Option<Val<'static>>, Unsure> {
+        let v = match self {
+            Ast::Un(Un::Plus, a) => return a.default_value(aff, enc),
+            Ast::Cast(a, to) => match a.default_value(Affinity::Blob, enc)? {
+                Some(v) => cast(v, Affinity::of_type(to), enc)?,
+                None => return Ok(None),
+            },
+            Ast::Num(n) => match number(n, false) {
+                Some(v) if !(matches!(v, Val::Real(_)) && is_integer(n)) => v,
+                None if !is_integer(n) => return Err(Unsure),
+                // Too large, so it remains a text at first.
+                _ => return whole(n, aff, enc).map(Some),
+            },
+            Ast::Un(Un::Neg, a) => match &**a {
+                Ast::Num(n) if is_integer(n) && !is_hex(n) => return whole(&format!("-{n}"), aff, enc).map(Some),
+                Ast::Num(n) if !is_hex(n) => number(n, true).ok_or(Unsure)?,
+                a => match a.default_value(aff, enc)? {
+                    Some(v) => match cast(v, Affinity::Numeric, enc)? {
+                        Val::Int(i) => i.checked_neg().map_or(Val::Real(-(i as f64)), Val::Int),
+                        Val::Real(r) => Val::Real(-r),
+                        v => v,
+                    },
+                    None => return Ok(None),
+                },
+            },
+            a => match a.literal(enc) {
+                Some(v) => v,
+                None => return Ok(None),
+            },
+        };
+        apply_affinity(v, aff, enc).map(|v| Some(v.into_owned()))
     }
 
     /// Strips COLLATE and likely().
@@ -816,6 +901,11 @@ impl Ast {
             }
             a => a,
         }
+    }
+
+    /// Whether this is a string below more than one COLLATE. For SQLite, that is no name of a column.
+    pub fn is_hidden_string(&self) -> bool {
+        matches!(self, Ast::Collate(a, _) if matches!(**a, Ast::Collate(..)) && matches!(a.key_part().0, Ast::Str(_)))
     }
 
     /// Strips COLLATE; an index on what remains is a column if this is just a name.
@@ -1903,11 +1993,11 @@ mod tests {
             ("+ @", 5, 5),
             ("~ @", 25, 25),
             ("NOT @", 5, 5),
-            ("@ ISNULL", 5, 5),
-            ("@ NOTNULL", 5, 5),
-            ("@ NOT NULL", 5, 5),
-            ("@ IS NULL", 5, 5),
-            ("@ IS NOT NULL", 5, 5),
+            ("@ ISNULL", 0, 0),
+            ("@ NOTNULL", 0, 0),
+            ("@ NOT NULL", 0, 0),
+            ("@ IS NULL", 0, 0),
+            ("@ IS NOT NULL", 0, 0),
             ("@ IS TRUE", 5, 5),
             ("@ IS NOT FALSE", 5, 5),
             ("@ IS likely(TRUE)", 220, 220),
@@ -1966,7 +2056,7 @@ mod tests {
             ("- (@)", 10, 10),
             ("(@) IS TRUE", 5, 5),
             ("NOT NOT @", 5, 5),
-            ("NOT @ IS NULL", 5, 5),
+            ("NOT @ IS NULL", 0, 0),
             ("current_date = @", 220, 220),
             ("@ + #", 1219, 1219),
             ("@ - #", 1219, 1219),
@@ -1984,9 +2074,9 @@ mod tests {
             ("@ <= #", 507, 507),
             ("@ > #", 507, 507),
             ("@ >= #", 507, 507),
-            ("@ IS #", 507, 507),
-            ("@ IS NOT #", 507, 507),
-            ("@ IS DISTINCT FROM #", 507, 507),
+            ("@ IS #", 502, 502),
+            ("@ IS NOT #", 502, 502),
+            ("@ IS DISTINCT FROM #", 502, 502),
             ("@ AND #", 293, 293),
             ("@ OR #", 175, 175),
             ("nullif(@, #)", 435, 435),

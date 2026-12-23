@@ -44,31 +44,14 @@ fn fill(template: &str, words: Vec<&str>, by: &str, depth: u32, ours: impl Fn(&s
                     })
                     .collect();
                 let sql = template.replace("...", &gap.join(by));
-                let theirs = match c.prepare(&sql).map(|_| ()) {
-                    // What follows is left open. When SQLite reads a file, this is no error.
-                    Err(e) if e.to_string().contains("no such collation sequence") => continue,
-                    // Whether the table exists and suits the trigger is checked elsewhere.
-                    Err(e) if e.to_string().contains("no such table") => Ok(()),
-                    Err(e) if e.to_string().contains("cannot create INSTEAD OF trigger") => Ok(()),
-                    // Here an unknown function makes the check incomplete, but is no error.
-                    Err(e) if e.to_string().contains("no such function") => continue,
-                    // SQLite ignores this name when it reads a file: tests/schema.rs has these cases.
-                    Err(e) if sql.contains("ON u .") && e.to_string().contains("cannot reference") => continue,
-                    // SQLite ignores whatever follows a semicolon, but never writes any of it.
-                    Ok(()) if !sql.contains("BEGIN") && sql.find(';').is_some_and(|i| i + 1 < sql.len()) => continue,
-                    r => r,
-                };
-                accepted += usize::from(theirs.is_ok());
                 let here = ours(&sql);
-                // SQLite finds some errors only when it carries the statement out.
-                if theirs.is_ok() && !here {
-                    let fails = c.execute_batch(&format!("BEGIN; {sql}")).is_err();
-                    let _ = c.execute_batch("ROLLBACK");
-                    if fails {
-                        continue;
-                    }
+                let mut theirs = c.prepare(&sql).map(|_| ()).map_err(|e| e.to_string());
+                if here && theirs.is_err() {
+                    // Some things are refused only when they are created, not when they are read.
+                    theirs = read(&sql);
                 }
-                if theirs.is_ok() != here {
+                accepted += usize::from(theirs.is_ok());
+                if theirs.is_ok() != here && (here || !never_written(&c, &sql)) {
                     wrong.push(format!("{sql}: SQLite: {theirs:?}"));
                 }
             }
@@ -81,6 +64,48 @@ fn fill(template: &str, words: Vec<&str>, by: &str, depth: u32, ours: impl Fn(&s
     let some: Vec<_> = wrong.iter().step_by(1 + wrong.len() / 25).collect();
     assert!(wrong.is_empty(), "{} of {total} differ: {some:#?}", wrong.len());
     assert!(accepted > 0 && accepted < total);
+}
+
+/// The type, name and table that belong into the schema with a definition that we accept.
+fn names(sql: &str) -> Option<(&'static str, String, String)> {
+    if let Some(n) = query::view(sql) {
+        return Some(("view", n.clone(), n));
+    }
+    if let Some(t) = query::trigger(sql) {
+        return Some(("trigger", t.name, t.table));
+    }
+    if let Some(t) = Table::parse(sql, Encoding::Utf8, true) {
+        return Some(("table", t.name.clone(), t.name));
+    }
+    let i = Table::parse("CREATE TABLE u(a, b, c)", Encoding::Utf8, true)?.index(sql, Encoding::Utf8, true)?;
+    Some(("index", i.name, i.table))
+}
+
+/// Lets SQLite read a definition that we accept, as if it were in a file.
+fn read(sql: &str) -> Result<(), String> {
+    let (kind, name, table) = names(sql).ok_or("not accepted here")?;
+    let run = || {
+        let c = Connection::open_in_memory()?;
+        c.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false)?;
+        // The new object takes the place of one of these, as its root must exist.
+        c.execute_batch(&format!("{BASE} CREATE TABLE x1(a); CREATE INDEX x2 ON u(a); PRAGMA writable_schema = ON;"))?;
+        c.execute(
+            "INSERT INTO sqlite_schema SELECT ?1, ?2, ?3, coalesce((SELECT rootpage FROM sqlite_schema WHERE name = ?4), 0), ?5",
+            [kind, &name, &table, if kind == "table" { "x1" } else if kind == "index" { "x2" } else { "" }, sql],
+        )?;
+        c.execute("DELETE FROM sqlite_schema WHERE name IN ('x1', 'x2')", [])?;
+        c.execute_batch("PRAGMA writable_schema = OFF; PRAGMA schema_version = 99;")?;
+        c.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+    };
+    run().map_err(|e: rusqlite::Error| e.to_string())
+}
+
+/// Whether SQLite reads this but would not have written it, so that we may call it unknown.
+fn never_written(c: &Connection, sql: &str) -> bool {
+    let fails = c.execute_batch(&format!("BEGIN; {sql}")).is_err();
+    let _ = c.execute_batch("ROLLBACK");
+    // Whatever follows a semicolon is ignored, and not stored either.
+    fails || !sql.contains("BEGIN") && sql.find(';').is_some_and(|i| i + 1 < sql.len())
 }
 
 fn table(sql: &str) -> bool {
@@ -214,7 +239,7 @@ fn views() {
     compare(
         "CREATE VIEW w AS SELECT a ...",
         "FROM u v a b , ( ) WHERE GROUP ORDER BY HAVING LIMIT OFFSET 1 AS JOIN LEFT NATURAL ON USING UNION ALL SELECT * .",
-        |sql| query::view(sql).is_some(),
+        view,
     );
     compare("CREATE VIEW w ...", "( ) , a b AS SELECT 1 VALUES WITH x IF ; 'q' RECURSIVE . MATERIALIZED", |sql| {
         query::view(sql).is_some()
@@ -226,18 +251,359 @@ fn triggers() {
     compare(
         "CREATE TRIGGER g ... ON u BEGIN SELECT 1; END",
         "BEFORE AFTER INSTEAD OF INSERT UPDATE DELETE a b , ( ) IF main .",
-        |sql| query::trigger(sql).is_some(),
+        trigger,
     );
     compare(
         "CREATE TRIGGER g UPDATE ON u ... BEGIN SELECT 1; END",
         "FOR EACH ROW WHEN new old . a 1 ( ) , NOT AFTER",
-        |sql| query::trigger(sql).is_some(),
+        trigger,
     );
     compare(
         "CREATE TRIGGER g AFTER UPDATE ON u BEGIN ... END",
         "SELECT 1 ; INSERT OR IGNORE INTO u VALUES ( ) UPDATE SET a = DELETE FROM WHERE new . RAISE , DEFAULT",
-        |sql| query::trigger(sql).is_some(),
+        trigger,
     );
+}
+
+fn trigger(sql: &str) -> bool {
+    // Whether its table exists and suits it is checked elsewhere.
+    query::trigger(sql).is_some_and(|t| !t.instead && t.table.eq_ignore_ascii_case("u"))
+}
+
+fn index(sql: &str) -> bool {
+    let t = Table::parse("CREATE TABLE u(a, b, c)", Encoding::Utf8, true).unwrap();
+    t.index(sql, Encoding::Utf8, true).is_some()
+}
+
+/// Where the numbers of values must agree, and where nobody looks.
+#[test]
+fn row_values() {
+    let values = "(1, 2)|(1)|1|((1, 2))|(1, 2, 3)|,|(SELECT 1, 2)|(|)|a|+";
+    for left in ["(1, 2)", "((1, 2))", "(1)", "1", "+(1, 2)", "(1, 2) COLLATE x", "(SELECT 1, 2)", "(1, 2) NOT"] {
+        phrases(&format!("CREATE VIEW w AS SELECT {left} IN (...)"), values, 3, view);
+        // In a table, rows compared with single values are an error as soon as one is written.
+        if ["(1, 2)", "((1, 2))", "(1, 2) NOT"].contains(&left) {
+            phrases(&format!("CREATE TABLE t(a, b CHECK ({left} IN (...)))"), values, 3, table);
+        }
+    }
+    phrases("CREATE VIEW w AS VALUES ...", "(1, 2)|(1)|,|((1, 2))|UNION|SELECT 1|SELECT 1, 2|ORDER BY 1|ALL", 4, view);
+    phrases("CREATE VIEW w(...) AS SELECT 1", "a|b|,|'a'|c COLLATE x|DESC|rowid", 4, view);
+    let step = |s: &str| format!("CREATE TRIGGER g AFTER INSERT ON u BEGIN {s}; END");
+    for columns in ["a", "(a)", "(a, b)", "(a, a, b)"] {
+        phrases(&step(&format!("UPDATE u SET {columns} = ...")), values, 3, trigger);
+    }
+    let words = "a|b|,|(|)|=|1|(1, 2)|(a, b)|c = 1|FROM u|WHERE a";
+    phrases(&step("UPDATE u SET ..."), words, 4, trigger);
+    phrases(&step("INSERT INTO u ..."), "(a, b)|(a)|VALUES|(1)|(1, 2)|,|SELECT 1|DEFAULT|u|AS", 4, trigger);
+    let words = "ON CONFLICT|(a)|(a, b)|DO NOTHING|DO UPDATE|SET a = 1|SET (a, b) = (1)|WHERE a|excluded.a|RETURNING a";
+    phrases(&step("INSERT INTO u VALUES (1, 2, 3) ..."), words, 4, trigger);
+}
+
+/// SQLite replaces some conditions by 0 or 1 while it reads them, and then forgets what was in them.
+#[test]
+fn forgotten_parts() {
+    let words = "nope|length(1, 2)|0|0_0|'x'|a|AND|IS NULL|IS NOT|NULL|IN ()|NOT|COLLATE nocase|(|)";
+    phrases("CREATE TABLE t(a CHECK (...))", words, 5, table);
+    phrases("CREATE TABLE t(a DEFAULT (...))", words, 4, table);
+    phrases("CREATE INDEX i ON u(...)", words, 4, index);
+    phrases("CREATE INDEX i ON u(a) WHERE ...", words, 4, index);
+    // Strings are names of columns in some places.
+    let words = "'a'|\"a\"|a|'nope'|COLLATE nocase|COLLATE 'rtrim'|(|)|,|DESC|+|1";
+    phrases("CREATE INDEX i ON u(...)", words, 4, index);
+    phrases("CREATE TABLE t(a, UNIQUE (...))", words, 4, table);
+    phrases("CREATE TABLE t(a, PRIMARY KEY (...))", words, 4, table);
+    phrases("CREATE TABLE t(a, PRIMARY KEY (...)) WITHOUT ROWID", words, 4, table);
+}
+
+/// Both may accept a definition and mean different things by it. So compare which columns, collations
+/// and directions the keys have, too.
+#[test]
+fn meaning_of_keys() {
+    use crate::schema::{Key, KeyPart};
+    let words = "'a'|\"a\"|a|b|'nope'|\"nope\"|COLLATE nocase|COLLATE 'rtrim'|(|)|,|DESC|ASC|+|rowid|[c]|WHERE a";
+    let words: Vec<&str> = words.split('|').collect();
+    let show = |key: &[KeyPart]| -> Vec<(i64, bool, String)> {
+        key.iter()
+            .map(|k| {
+                let col = match &k.key {
+                    Key::Col(c) => *c as i64,
+                    Key::Expr(_) => -2,
+                };
+                (col, k.desc, format!("{:?}", k.coll).to_ascii_lowercase())
+            })
+            .collect()
+    };
+    let columns = "a TEXT, b COLLATE nocase, c COLLATE rtrim";
+    let templates = [
+        format!("CREATE TABLE t({columns}); CREATE INDEX i ON t(...)"),
+        format!("CREATE TABLE t({columns}); CREATE INDEX i ON t(b, ...)"),
+        format!("CREATE TABLE t({columns}, UNIQUE (...))"),
+        format!("CREATE TABLE t({columns}, PRIMARY KEY (...))"),
+        format!("CREATE TABLE t({columns}, PRIMARY KEY (...)) WITHOUT ROWID"),
+        format!("CREATE TABLE t({columns}, PRIMARY KEY (b, ...)) WITHOUT ROWID"),
+        format!("CREATE TABLE t({columns}, UNIQUE (...), PRIMARY KEY (c, b, c)) WITHOUT ROWID"),
+    ];
+    let total: usize = (0..=4).map(|n| words.len().pow(n)).sum();
+    let results: Vec<(usize, Vec<String>)> = templates
+        .par_iter()
+        .flat_map(|t| (0..total).into_par_iter().chunks(2048).map(move |c| (t, c)))
+        .map(|(template, chunk)| {
+            let c = Connection::open_in_memory().unwrap();
+            let (mut compared, mut wrong) = (0, vec![]);
+            for mut i in chunk {
+                let (mut n, mut size) = (0, 1);
+                while i >= size {
+                    i -= size;
+                    size *= words.len();
+                    n += 1;
+                }
+                let mut gap = vec![];
+                for _ in 0..n {
+                    gap.push(words[i % words.len()]);
+                    i /= words.len();
+                }
+                let sql = template.replace("...", &gap.join(" "));
+                let ok = c.execute_batch(&sql).is_ok();
+                let mut parts = sql.split("; ");
+                let t = Table::parse(parts.next().unwrap(), Encoding::Utf8, true);
+                let ours = t.and_then(|t| {
+                    Some(match parts.next() {
+                        Some(index) => vec![show(&t.index(index, Encoding::Utf8, true)?.key)],
+                        None => t.constraints.iter().map(|k| show(&k.key)).collect(),
+                    })
+                });
+                if let (true, Some(mut ours)) = (ok, ours) {
+                    let list = "SELECT l.seq, x.cid, x.desc, lower(x.coll) FROM pragma_index_list('t') l,
+                                pragma_index_xinfo(l.name) x WHERE x.key ORDER BY l.name, x.seqno";
+                    let mut theirs: Vec<Vec<(i64, bool, String)>> = vec![];
+                    let mut last = -1;
+                    let mut q = c.prepare_cached(list).unwrap();
+                    let mut rows = q.query([]).unwrap();
+                    while let Some(r) = rows.next().unwrap() {
+                        let seq: i64 = r.get_unwrap(0);
+                        if seq != last {
+                            theirs.push(vec![]);
+                            last = seq;
+                        }
+                        theirs.last_mut().unwrap().push((r.get_unwrap(1), r.get_unwrap(2), r.get_unwrap(3)));
+                    }
+                    ours.sort();
+                    theirs.sort();
+                    compared += 1;
+                    if ours != theirs {
+                        wrong.push(format!("{sql}: here {ours:?}, SQLite {theirs:?}"));
+                    }
+                } else if ok
+                    || (template.contains("TABLE t(")
+                        && c.is_autocommit()
+                        && Table::parse(&sql, Encoding::Utf8, true).is_some())
+                {
+                    wrong.push(format!("{sql}: accepted by {}", if ok { "SQLite only" } else { "us only" }));
+                }
+                c.execute_batch("DROP TABLE IF EXISTS t").unwrap();
+            }
+            (compared, wrong)
+        })
+        .collect();
+    let compared: usize = results.iter().map(|r| r.0).sum();
+    let wrong: Vec<_> = results.into_iter().flat_map(|r| r.1).collect();
+    println!("keys: {} definitions, {compared} accepted and compared, {} differ", total * templates.len(), wrong.len());
+    assert!(wrong.is_empty(), "{} differ: {:#?}", wrong.len(), &wrong[..wrong.len().min(40)]);
+    assert!(compared > 4000);
+}
+
+/// The value of a column in a row that is older than the column. Whatever is computed here must be
+/// what SQLite reads.
+#[test]
+fn defaults() {
+    use crate::expr::Affinity;
+    use crate::schema::Default as Value;
+    use crate::value::Val;
+    use rusqlite::types::ValueRef;
+    let words = "-|+|~|5|0|1.5|5.0|1_0|0x10|0x8000000000000000|0x12345678901234567|9223372036854775808|99999999999999999999|\
+                 '12'|' 3.0'|'x'|'0x5'|x'3132'|NULL|TRUE|\"true\"|b|CURRENT_TIME|(|)|CAST(|AS TEXT)|AS INT)|AS REAL)|AS BLOB)|\
+                 IS NULL|IS NOT NULL|IN ()|NOT IN ()|AND|OR|COLLATE nocase|f(1)|NOT";
+    let mut words: Vec<&str> = words.split('|').map(str::trim).filter(|w| !w.is_empty()).collect();
+    words.push("||");
+    let depth = std::env::var("GRAMMAR_DEPTH").map_or(3, |d| d.parse().unwrap());
+    let total: usize = (0..=depth).map(|n| words.len().pow(n)).sum();
+    let types = ["", "TEXT", "INT", "REAL", "NUMERIC", "BLOB"];
+    let places: Vec<_> = types
+        .iter()
+        .flat_map(|t| [(t, "DEFAULT ..."), (t, "DEFAULT (...)")])
+        .flat_map(|(t, d)| [("UTF-8", Encoding::Utf8), ("UTF-16le", Encoding::Utf16le)].map(|e| (t, d, e)))
+        .collect();
+    let results: Vec<(usize, usize, Vec<String>)> = places
+        .par_iter()
+        .flat_map(|p| (0..total).into_par_iter().chunks(2048).map(move |c| (p, c)))
+        .map(|((ty, clause, (name, enc)), chunk)| {
+            let c = Connection::open_in_memory().unwrap();
+            c.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false).unwrap();
+            c.execute_batch(&format!(
+                "PRAGMA encoding = '{name}'; CREATE TABLE t(a); INSERT INTO t VALUES (1); PRAGMA writable_schema = ON"
+            ))
+            .unwrap();
+            let (mut computed, mut unsure, mut wrong) = (0, 0, vec![]);
+            for mut i in chunk {
+                let (mut n, mut size) = (0, 1);
+                while i >= size {
+                    i -= size;
+                    size *= words.len();
+                    n += 1;
+                }
+                let mut gap = vec![];
+                for _ in 0..n {
+                    gap.push(words[i % words.len()]);
+                    i /= words.len();
+                }
+                let sql = format!("CREATE TABLE t(a, b {ty} {})", clause.replace("...", &gap.join(" ")));
+                let ours = Table::parse(&sql, *enc, true);
+                if c.prepare(&sql.replacen(" t(", " n(", 1)).is_err() {
+                    if ours.is_some() {
+                        wrong.push(format!("{sql}: refused by SQLite"));
+                    }
+                    continue;
+                }
+                let Some(ours) = ours else {
+                    wrong.push(format!("{sql}: refused here"));
+                    continue;
+                };
+                // More than one column, or none.
+                if ours.cols.len() != 2 {
+                    continue;
+                }
+                c.execute("UPDATE sqlite_schema SET sql = ?1", [&sql]).unwrap();
+                let version: i64 = c.query_row("PRAGMA schema_version", [], |r| r.get(0)).unwrap();
+                c.execute_batch(&format!("PRAGMA schema_version = {}", version + 1)).unwrap();
+                let theirs = c.query_row("SELECT b FROM t", [], |r| {
+                    Ok(match r.get_ref(0)? {
+                        ValueRef::Null => "NULL".to_string(),
+                        ValueRef::Integer(i) => format!("{i}"),
+                        ValueRef::Real(r) => format!("real {r:?}"),
+                        ValueRef::Text(t) => format!("text {:?}", String::from_utf8_lossy(t)),
+                        ValueRef::Blob(b) => format!("blob {b:?}"),
+                    })
+                });
+                let theirs = theirs.unwrap_or_else(|e| e.to_string());
+                let col = &ours.cols[1];
+                let here = match &col.default {
+                    Value::Unknown => {
+                        unsure += 1;
+                        continue;
+                    }
+                    Value::Value(v) => match v {
+                        Val::Null => "NULL".to_string(),
+                        Val::Int(i) if col.affinity == Affinity::Real => format!("real {:?}", *i as f64),
+                        Val::Int(i) => format!("{i}"),
+                        Val::Real(r) => format!("real {r:?}"),
+                        Val::Text(t) => format!("text {:?}", String::from_utf8_lossy(&enc.decode(t))),
+                        Val::Blob(b) => format!("blob {b:?}"),
+                    },
+                };
+                computed += 1;
+                if here != theirs {
+                    wrong.push(format!("{sql} in {name}: here {here}, SQLite {theirs}"));
+                }
+            }
+            (computed, unsure, wrong)
+        })
+        .collect();
+    let computed: usize = results.iter().map(|r| r.0).sum();
+    let unsure: usize = results.iter().map(|r| r.1).sum();
+    let wrong: Vec<_> = results.into_iter().flat_map(|r| r.2).collect();
+    println!(
+        "defaults: {} definitions, {computed} values computed, {unsure} uncertain, {} differ",
+        total * places.len(),
+        wrong.len()
+    );
+    assert!(wrong.is_empty(), "{} differ: {:#?}", wrong.len(), &wrong[..wrong.len().min(40)]);
+    assert!(unsure * 20 < computed);
+}
+
+/// How many of everything are too many? What SQLite has no limit for, we must not refuse either.
+#[test]
+fn numbers() {
+    let trigger_of = |s: &str| format!("CREATE TRIGGER g AFTER INSERT ON u BEGIN {s}; END");
+    type Ours = fn(&str) -> bool;
+    // The definition, what is repeated in its gap, and what separates it. # is the number.
+    let shapes: Vec<(String, &str, &str, Ours)> = [
+        ("CREATE VIEW w AS SELECT ...", "1", ",", view as Ours),
+        ("CREATE VIEW w AS SELECT f(...)", "1", ",", view),
+        ("CREATE VIEW w AS SELECT sum(1 ORDER BY ...)", "1", ",", view),
+        ("CREATE VIEW w AS SELECT 1 IN (...)", "1", ",", view),
+        ("CREATE VIEW w AS SELECT (1, 1) IN (...)", "(1, 1)", ",", view),
+        ("CREATE VIEW w AS SELECT (...)", "1", ",", view),
+        ("CREATE VIEW w AS SELECT CASE ... END", "WHEN 1 THEN 1", " ", view),
+        ("CREATE VIEW w AS SELECT 1 FROM ...", "u", ",", view),
+        ("CREATE VIEW w AS SELECT 1 FROM ...", "u", " JOIN ", view),
+        ("CREATE VIEW w AS SELECT 1 FROM (...)", "u", ",", view),
+        ("CREATE VIEW w AS SELECT 1 GROUP BY ...", "1", ",", view),
+        ("CREATE VIEW w AS SELECT 1 ORDER BY ...", "1", ",", view),
+        ("CREATE VIEW w AS VALUES (...)", "1", ",", view),
+        ("CREATE VIEW w AS VALUES ...", "(1)", ",", view),
+        ("CREATE VIEW w AS ...", "SELECT 1", " UNION ALL ", view),
+        ("CREATE VIEW w AS SELECT * FROM (...)", "SELECT 1", " EXCEPT ", view),
+        ("CREATE VIEW w AS ...", "VALUES (1)", " UNION ", view),
+        ("CREATE VIEW w AS SELECT 1 IN (...)", "VALUES (1), (2)", " UNION ", view),
+        ("CREATE VIEW w AS WITH ... SELECT 1", "c# AS (SELECT 1)", ",", view),
+        ("CREATE VIEW w AS SELECT 1 WINDOW ...", "c# AS (ORDER BY 1)", ",", view),
+        ("CREATE VIEW w(...) AS SELECT 1", "c#", ",", view),
+        ("CREATE TABLE t(...)", "c#", ",", table),
+        ("CREATE TABLE t(a, ...)", "CHECK (1)", ",", table),
+        ("CREATE TABLE t(a, ...)", "UNIQUE (a)", ",", table),
+        ("CREATE TABLE t(a, UNIQUE (...))", "a", ",", table),
+        ("CREATE TABLE t(a, PRIMARY KEY (...))", "a", ",", table),
+        ("CREATE TABLE t(a, PRIMARY KEY (...)) WITHOUT ROWID", "a", ",", table),
+        ("CREATE TABLE t(a, FOREIGN KEY (a) REFERENCES u(...))", "a", ",", table),
+        ("CREATE TABLE t(a CHECK (f(...)))", "1", ",", table),
+        ("CREATE TABLE t(a CHECK (max(...)))", "1", ",", table),
+        ("CREATE TABLE t(a CHECK (a IN (...)))", "1", ",", table),
+        ("CREATE TABLE t(a ...)", "x", " ", table),
+        ("CREATE INDEX i ON u(...)", "a", ",", index),
+        ("CREATE INDEX i ON u(...)", "a + 1", ",", index),
+    ]
+    .into_iter()
+    .map(|(a, b, c, d)| (a.to_string(), b, c, d))
+    .chain(
+        [
+            ("...", "SELECT 1", "; "),
+            ("UPDATE u SET ...", "a = 1", ","),
+            ("UPDATE u SET ...", "(a, b) = (1, 2)", ","),
+            ("INSERT INTO u VALUES (1) ON CONFLICT DO UPDATE SET ...", "a = 1", ","),
+            ("INSERT INTO u VALUES (1) ...", "ON CONFLICT (a) DO NOTHING", " "),
+            ("INSERT INTO u(...) VALUES (1)", "a", ","),
+            ("INSERT INTO u ...", "SELECT 1", " UNION "),
+            ("UPDATE u SET a = 1 FROM ...", "u", ","),
+        ]
+        .map(|(a, b, c)| (trigger_of(a), b, c, trigger as Ours)),
+    )
+    .collect();
+    let sizes = [
+        1, 2, 100, 126, 127, 128, 198, 199, 200, 201, 202, 499, 500, 501, 502, 998, 999, 1000, 1001, 1002, 1998, 1999,
+        2000, 2001, 2002, 2003, 5000, 33000,
+    ];
+    let cases: Vec<_> = shapes.iter().flat_map(|s| sizes.map(|n| (s, n))).collect();
+    let results: Vec<_> = cases
+        .par_iter()
+        .filter_map(|((template, word, by, ours), n)| {
+            let c = Connection::open_in_memory().unwrap();
+            c.execute_batch(BASE).unwrap();
+            let gap: Vec<String> = (0..*n).map(|i| word.replace('#', &i.to_string())).collect();
+            let sql = template.replace("...", &gap.join(by));
+            // When SQLite reads a file it does not look into the queries of views.
+            let theirs = c.execute_batch(&sql).map_err(|e| e.to_string());
+            if theirs.as_ref().is_err_and(|e| e.contains("no such function")) {
+                return None;
+            }
+            // How deep the parser may go differs between versions, so we stop early.
+            if *n > 250 && word.starts_with("ON CONFLICT") && theirs.is_ok() && !ours(&sql) {
+                return None;
+            }
+            let short = format!("{n} times {word:?} separated by {by:?} in {template}");
+            (theirs.is_ok() != ours(&sql)).then(|| format!("{short}: {:.90}", format!("{theirs:?}")))
+        })
+        .collect();
+    assert!(results.is_empty(), "{} of {} differ: {results:#?}", results.len(), cases.len());
 }
 
 /// Expressions and queries of great depth: SQLite refuses them at some point, and so must we, and

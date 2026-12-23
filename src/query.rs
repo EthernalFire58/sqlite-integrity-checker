@@ -1,9 +1,13 @@
 //! Syntax of views and triggers. SQLite refuses to open a database in which one of them does
 //! not parse, so it matters here, but nothing about their meaning does.
 
-use crate::expr::Ast;
+use crate::expr::{Ast, NESTING};
 use crate::schema::{conflict_action, if_not_exists, names};
 use crate::sql::{Cur, Tok, tokenize};
+
+/// Limits of SQLite: tables after FROM, and terms of UNION and the like.
+const MAX_TABLES: usize = 200;
+const MAX_TERMS: usize = 500;
 
 pub struct Trigger {
     pub name: String,
@@ -174,7 +178,13 @@ fn assignments(c: &mut Cur) -> Option<()> {
 }
 
 fn upsert(c: &mut Cur) -> Option<()> {
+    let mut n = 0;
     while c.kw("on") {
+        // For SQLite, each is nested in the one before.
+        n += 1;
+        if n > NESTING {
+            return None;
+        }
         c.need(&["conflict"])?;
         let any = !c.sym("(");
         if !any {
@@ -203,18 +213,19 @@ fn exprs(c: &mut Cur, depth: u32) -> Option<()> {
     Some(())
 }
 
-/// The list after ORDER BY, where NULLS FIRST is allowed.
-pub fn sort_list(c: &mut Cur, depth: u32) -> Option<()> {
-    loop {
+/// The list after ORDER BY, where NULLS FIRST is allowed. Returns its length.
+pub fn sort_list(c: &mut Cur, depth: u32) -> Option<usize> {
+    for n in 1.. {
         Ast::nested(c, depth)?;
         let _ = c.kw("asc") || c.kw("desc");
         if c.kw("nulls") {
             c.one_of(&["first", "last"])?;
         }
         if !c.sym(",") {
-            return Some(());
+            return Some(n);
         }
     }
+    None
 }
 
 /// Whether a subquery starts here.
@@ -247,12 +258,20 @@ pub fn select(c: &mut Cur, depth: u32) -> Option<()> {
             }
         }
     }
+    let mut terms = 0;
     loop {
-        let ordered = one_select(c, depth)?;
+        let arm = one_select(c, depth)?;
+        let first = terms == 0;
+        // Several rows of VALUES are a query of their own, but not at the beginning.
+        terms += if first { arm.rows.unwrap_or(1) } else { 1 };
         match c.one_of(&["union", "except", "intersect"]) {
-            None => return Some(()),
+            // SQLite does not count if the last term is VALUES.
+            None => {
+                let counts = !arm.rows.is_some_and(|n| first || n == 1);
+                return (!counts || terms <= MAX_TERMS).then_some(());
+            }
             // ORDER BY and LIMIT belong at the very end.
-            Some(_) if ordered => return None,
+            Some(_) if arm.ordered => return None,
             Some(op) => {
                 if op == 0 {
                     c.kw("all");
@@ -262,6 +281,14 @@ pub fn select(c: &mut Cur, depth: u32) -> Option<()> {
     }
 }
 
+/// What `select` must know about each of its terms.
+struct Arm {
+    /// It ended with ORDER BY or LIMIT.
+    ordered: bool,
+    /// The number of rows after VALUES.
+    rows: Option<usize>,
+}
+
 /// `( select )`
 pub fn subquery(c: &mut Cur, depth: u32) -> Option<()> {
     c.need_sym("(")?;
@@ -269,15 +296,14 @@ pub fn subquery(c: &mut Cur, depth: u32) -> Option<()> {
     c.need_sym(")")
 }
 
-/// True if it ended with ORDER BY or LIMIT.
-fn one_select(c: &mut Cur, depth: u32) -> Option<bool> {
+fn one_select(c: &mut Cur, depth: u32) -> Option<Arm> {
     if c.kw("values") {
-        loop {
+        for n in 1.. {
             c.need_sym("(")?;
             exprs(c, depth)?;
             c.need_sym(")")?;
             if !c.sym(",") {
-                return Some(false);
+                return Some(Arm { ordered: false, rows: Some(n) });
             }
         }
     }
@@ -346,7 +372,7 @@ fn one_select(c: &mut Cur, depth: u32) -> Option<bool> {
             Ast::nested(c, depth)?;
         }
     }
-    Some(ordered || limited)
+    Some(Arm { ordered: ordered || limited, rows: None })
 }
 
 /// Whether OVER and WINDOW are keywords before this. FILTER is a name in most places, but not here.
@@ -380,8 +406,7 @@ pub fn table<'t>(c: &mut Cur<'t>) -> Option<&'t str> {
 }
 
 fn tables(c: &mut Cur, depth: u32) -> Option<()> {
-    let mut first = true;
-    loop {
+    for n in 1..=MAX_TABLES {
         if c.at_sym("(") {
             c.i += 1;
             let depth = Ast::deeper(depth)?;
@@ -415,30 +440,30 @@ fn tables(c: &mut Cur, depth: u32) -> Option<()> {
             id_list(c)?;
             c.need_sym(")")?;
         }
-        if first && (on || using) {
+        if n == 1 && (on || using) {
             return None;
         }
-        first = false;
         if c.sym(",") || c.kw("join") {
             continue;
         }
         let kinds = ["natural", "left", "right", "full", "inner", "cross", "outer"];
         let mut used = [false; 7];
-        let mut n = 0;
+        let mut words = 0;
         while let Some(k) = c.one_of(&kinds) {
             used[k] = true;
-            n += 1;
+            words += 1;
         }
-        if n == 0 {
+        if words == 0 {
             return Some(());
         }
         let [_, left, right, full, inner, cross, outer] = used;
         let sided = left || right || full;
-        if n > 3 || ((inner || cross) && (sided || outer)) || (outer && !sided) {
+        if words > 3 || ((inner || cross) && (sided || outer)) || (outer && !sided) {
             return None;
         }
         c.need(&["join"])?;
     }
+    None
 }
 
 struct Window<'t> {

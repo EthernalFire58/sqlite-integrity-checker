@@ -3,10 +3,9 @@
 //! `None` means that SQLite would refuse the definition, or, rarely, that it uses something
 //! which is not supported here.
 
-use crate::expr::{Affinity, Ast, ColInfo, Expr, Place, Scope, apply_affinity, column_type};
+use crate::expr::{Affinity, Ast, ColInfo, Expr, MAX_COLUMNS, Place, Scope, column_type};
 use crate::sql::{Cur, Quote, Tok, is_join_word, tokenize};
 use crate::value::{Coll, Encoding, Val};
-use std::borrow::Cow;
 
 #[derive(Clone, Debug)]
 pub enum Default {
@@ -202,7 +201,7 @@ fn sort_list(c: &mut Cur) -> Option<Vec<(Ast, bool)>> {
         }
         out.push((e, desc));
         if !c.sym(",") {
-            return Some(out);
+            return (out.len() <= MAX_COLUMNS).then_some(out);
         }
     }
 }
@@ -279,7 +278,7 @@ impl Builder {
     fn column(&mut self, c: &mut Cur, enc: Encoding, strict: bool) -> Option<()> {
         let index = self.cols.len();
         let name = c.name()?.to_string();
-        if self.col(&name).is_some() {
+        if index >= MAX_COLUMNS || self.col(&name).is_some() {
             return None;
         }
         let ty = column_type(c)?;
@@ -358,9 +357,12 @@ impl Builder {
         (!has_default || self.cols[index].generated == Generated::No).then_some(())
     }
 
-    fn key(&self, list: Vec<(Ast, bool)>) -> Option<Vec<RawPart>> {
+    fn key(&self, list: Vec<(Ast, bool)>, primary: bool) -> Option<Vec<RawPart>> {
         list.into_iter()
             .map(|(e, desc)| {
+                if !primary && e.is_hidden_string() {
+                    return None;
+                }
                 let (e, coll) = e.key_part();
                 Some(RawPart { col: self.col(key_name(e)?)?, coll: coll.map(Coll::from_name), desc })
             })
@@ -376,12 +378,12 @@ impl Builder {
             let list = sort_list(c)?;
             let auto = c.kw("autoincrement");
             c.need_sym(")")?;
-            let key = self.key(list)?;
+            let key = self.key(list, true)?;
             let conflict = conflict(c)?;
             self.primary_key(key, false, conflict, auto)?;
         } else if c.kw("unique") {
             c.need_sym("(")?;
-            let key = self.key(sort_list(c)?)?;
+            let key = self.key(sort_list(c)?, false)?;
             c.need_sym(")")?;
             let conflict = conflict(c)?;
             self.raw.push(RawConstraint { key, primary: false, conflict });
@@ -405,12 +407,12 @@ impl Builder {
 }
 
 fn default(c: &mut Cur, aff: Affinity, enc: Encoding) -> Option<Default> {
-    let v = if c.at_sym("(") {
+    let e = if c.at_sym("(") {
         let e = Ast::parens(c)?;
         if !e.is_constant() {
             return None;
         }
-        e.literal(enc)
+        e
     } else if let Some(Tok::Id(n, q)) = c.peek()
         && !["null", "current_date", "current_time", "current_timestamp"].iter().any(|w| c.at(w))
     {
@@ -419,11 +421,13 @@ fn default(c: &mut Cur, aff: Affinity, enc: Encoding) -> Option<Default> {
         if *q == Quote::None && is_join_word(n) {
             return None;
         }
-        Ast::Name(n.clone(), *q).literal(enc).or_else(|| Some(Val::Text(Cow::Owned(enc.encode(n)))))
+        let e = Ast::Name(n.clone(), *q);
+        if e.is_constant() { e } else { Ast::Str(n.clone()) }
     } else {
-        Ast::signed_term(c)?.literal(enc)
+        Ast::signed_term(c)?
     };
-    Some(v.and_then(|v| apply_affinity(v, aff, enc).ok()).map_or(Default::Unknown, Default::Value))
+    // SQLite only computes simple ones. ALTER TABLE does not add columns with any other.
+    Some(e.default_value(aff, enc).map_or(Default::Unknown, |v| Default::Value(v.unwrap_or(Val::Null))))
 }
 
 impl Table {
@@ -640,11 +644,12 @@ impl Table {
         c.end()?;
         let mut key = vec![];
         for (e, desc) in list {
+            let hidden = e.is_hidden_string();
             let (e, coll) = e.key_part();
             let coll = coll.map(Coll::from_name);
             // A lone string stands for a column here, never for its text.
             let expr = match e {
-                Ast::Str(n) => Ast::Name(n.clone(), Quote::Other),
+                Ast::Str(n) if !hidden => Ast::Name(n.clone(), Quote::Other),
                 e => e.clone(),
             };
             key.push(match resolve(&expr, Place::IndexKey)? {
