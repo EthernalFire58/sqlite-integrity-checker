@@ -103,7 +103,7 @@ pub enum Ast {
     Case(Option<Box<Ast>>, Vec<(Ast, Ast)>, Option<Box<Ast>>),
     Cast(Box<Ast>, String),
     Collate(Box<Ast>, String),
-    /// The flag tells whether an aggregate-only form such as DISTINCT was used.
+    /// The flag tells whether ORDER BY, FILTER or OVER was used, which only aggregates allow.
     Call(String, Vec<Ast>, bool),
 }
 
@@ -293,26 +293,32 @@ impl Ast {
                     not(Ast::Between(Box::new([lhs, lo, hi])), negated)
                 }
                 "in" => {
-                    if !c.sym("(") {
+                    let list = if !c.sym("(") {
                         // A table, or a function that returns one.
                         query::table(c)?;
                         if c.sym("(") {
                             Ast::list(c, depth)?;
                         }
-                        Ast::Rare
+                        vec![Ast::Rare]
                     } else if query::at_select(c) {
                         query::select(c, Ast::deeper(depth)?)?;
                         c.need_sym(")")?;
-                        Ast::Rare
+                        vec![Ast::Rare]
                     } else {
                         let list = Ast::list(c, depth)?;
-                        // Rows are compared with rows of the same size, or with a query.
-                        if let (Ast::Vector(l), false) = (&lhs, matches!(list[..], [] | [Ast::Query])) {
-                            let fits = |r: &Ast| matches!(r, Ast::Vector(r) if r.len() == l.len());
-                            list.iter().all(fits).then_some(())?;
+                        // Rows are compared with rows of the same size, for which SQLite makes a query
+                        // of them, or with a query.
+                        match (&lhs, &list[..]) {
+                            (Ast::Vector(_), []) => list,
+                            (Ast::Vector(_), [Ast::Query]) => vec![Ast::Rare],
+                            (Ast::Vector(l), _) => {
+                                let fits = |r: &Ast| matches!(r, Ast::Vector(r) if r.len() == l.len());
+                                list.iter().all(fits).then(|| vec![Ast::Rare])?
+                            }
+                            _ => list,
                         }
-                        not(Ast::In(Box::new(lhs), list), negated)
-                    }
+                    };
+                    not(Ast::In(Box::new(lhs), list), negated)
                 }
                 name => {
                     let mut args = vec![operand(c)?, lhs];
@@ -418,11 +424,11 @@ impl Ast {
             return Some(Ast::Name(name.clone(), *quote));
         }
         let distinct = c.kw("distinct");
-        let mut special = distinct || c.kw("all");
+        // Neither these nor * are refused where they make no difference.
+        let all = distinct || c.kw("all");
         let mut ordered = false;
         let mut args = vec![];
-        if !special && c.sym("*") {
-            special = true;
+        if !all && c.sym("*") {
             c.need_sym(")")?;
         } else if !c.sym(")") {
             let empty = c.at("order");
@@ -434,13 +440,13 @@ impl Ast {
             }
             if c.kw("order") {
                 c.need(&["by"])?;
-                (query::sort_list(c, depth)? <= MAX_COLUMNS).then_some(())?;
+                (query::sort_list(c, depth)? <= MAX_COLUMNS || empty).then_some(())?;
+                // Without arguments, SQLite forgets it.
                 ordered = !empty;
-                special = true;
             }
             c.need_sym(")")?;
         }
-        special |= query::filter_over(c, distinct, ordered, depth)?;
+        let special = query::filter_over(c, distinct, ordered, depth)? || ordered;
         if args.len() > MAX_ARGS {
             return None;
         }
@@ -493,7 +499,6 @@ impl Ast {
                 Ast::Num(n) => number(n, true)?,
                 _ => return None,
             },
-            Ast::Un(Un::Plus, a) if matches!(**a, Ast::Num(_)) => a.literal(enc)?,
             Ast::Name(n, q) => Val::Int(as_bool(n, *q)?.into()),
             _ => return None,
         })
@@ -522,31 +527,36 @@ pub fn type_name(c: &mut Cur) -> Option<String> {
         }
         c.need_sym(")")?;
     }
-    Some(type_text(c, from))
+    Some(type_text(c, from).0)
 }
 
-/// The type of a column. SQLite reads GENERATED ALWAYS as a part of it, and then removes it.
-pub fn column_type(c: &mut Cur) -> Option<String> {
+/// The type of a column, and whether text was dropped from it, which no STRICT table allows.
+/// SQLite reads GENERATED ALWAYS as a part of it, and then removes it.
+pub fn column_type(c: &mut Cur) -> Option<(String, bool)> {
     let from = c.i;
-    let ty = type_name(c)?;
+    type_name(c)?;
     let end = c.i;
     if end >= from + 2 && c.t[end - 1].is_kw("always") && c.t[end - 2].is_kw("generated") {
         c.i = end - 2;
-        let ty = type_text(c, from);
-        c.i = end;
-        return Some(ty);
     }
+    let ty = type_text(c, from);
+    c.i = end;
     Some(ty)
 }
 
-/// Everything from token `from` counts, even comments. But if it starts with a quoted part, SQLite
-/// drops the rest.
-fn type_text(c: &Cur, from: usize) -> String {
-    let text = if c.i > from { c.text(from) } else { "" };
-    if text.starts_with(['"', '\'', '`', '[']) {
-        return c.t[from].plain_name().unwrap_or_default().to_string();
+/// Everything from token `from` counts, even comments.
+fn type_text(c: &Cur, from: usize) -> (String, bool) {
+    let text = c.text(from);
+    let quotes = ['"', '\'', '`', '['];
+    let Some(inside) = text.strip_prefix(quotes) else { return (text.to_string(), false) };
+    let mut rest = inside.chars();
+    rest.next_back();
+    if !rest.as_str().contains(quotes) {
+        // SQLite takes the last character for the closing quote, whatever it is: [a] b is "a] ".
+        return (rest.as_str().to_string(), false);
     }
-    text.to_string()
+    // Otherwise only the part in quotes counts.
+    (c.t[from].plain_name().unwrap_or_default().to_string(), true)
 }
 
 fn as_bool(name: &str, q: Quote) -> Option<bool> {
@@ -710,7 +720,12 @@ impl Ast {
                 None => Expr::Opaque(None, vec![]),
             },
             Ast::Now => return (s.place == Place::Check).then_some(Expr::Opaque(None, vec![])),
-            Ast::Var | Ast::Rare | Ast::Query | Ast::Vector(_) => return None,
+            Ast::Var | Ast::Rare | Ast::Query => return None,
+            // Not where it is used as a value, but SQLite only notices that later, if at all.
+            Ast::Vector(v) => {
+                let parts: Option<Vec<_>> = v.iter().map(|x| x.resolve(s)).collect();
+                Expr::Opaque(None, parts?)
+            }
             Ast::Name(n, q) => match column(n) {
                 Some(c) => c,
                 None if *q == Quote::Double => Expr::Val(Val::Text(Cow::Owned(s.enc.encode(n)))),
@@ -776,8 +791,9 @@ impl Ast {
                 let list: Option<Vec<_>> = args.iter().map(|x| x.resolve(s)).collect();
                 let mut list = list?;
                 match call_allowed(name, args.len(), s.place) {
+                    _ if *special => return None,
                     None => return Some(Expr::Opaque(Some(name.to_ascii_lowercase()), list)),
-                    Some(ok) if !ok || *special => return None,
+                    Some(false) => return None,
                     _ => {}
                 }
                 let coll = list.iter().find_map(|a| s.coll(a)).unwrap_or(Coll::Binary);
@@ -957,7 +973,6 @@ impl Scope<'_> {
     fn coll(&self, e: &Expr) -> Option<Coll> {
         match e {
             Expr::Col(c) => Some(self.cols[*c].coll.clone()),
-            Expr::Rowid => Some(Coll::Binary),
             Expr::Cast(e, _) | Expr::Un(Un::Plus, e) => self.coll(e),
             Expr::Collate(_, c) => Some(c.clone()),
             // SQLite digs for it with rules of its own.
@@ -1003,6 +1018,7 @@ fn numeric<'a>(v: Val<'a>, enc: Encoding) -> Result<Val<'a>, Unsure> {
     let s = std::str::from_utf8(&t).map_err(|_| Unsure)?;
     let n = text_to_number(&t).filter(|_| portable_decimal(s)).ok_or(Unsure)?;
     Ok(match n {
+        Val::Int(0) if s.contains(['.', 'e', 'E']) && s.trim().starts_with('-') => Val::Real(-0.0),
         Val::Int(i) if s.contains(['.', 'e', 'E']) => Val::Real(i as f64),
         n => n,
     })
@@ -1393,12 +1409,16 @@ fn cast<'a>(v: Val<'a>, to: Affinity, enc: Encoding) -> Result<Val<'a>, Unsure> 
         (Val::Real(r), Affinity::Integer) => Val::Int(r as i64),
         (Val::Int(i), Affinity::Real) => Val::Real(i as f64),
         (v @ Val::Real(_), Affinity::Real) => v,
-        (v, to) => match (leading(v, enc)?, to) {
-            (v @ Val::Int(_), Affinity::Integer | Affinity::Numeric) => v,
-            (Val::Int(i), _) => Val::Real(i as f64),
-            (v @ Val::Real(_), Affinity::Real) => v,
-            _ => return Err(Unsure),
-        },
+        (v, to) => {
+            let minus = matches!(&v, Val::Text(t) | Val::Blob(t) if skip_spaces(&enc.decode(t)).starts_with(b"-"));
+            match (leading(v, enc)?, to) {
+                (v @ Val::Int(_), Affinity::Integer | Affinity::Numeric) => v,
+                (Val::Int(0), _) if minus => Val::Real(-0.0),
+                (Val::Int(i), _) => Val::Real(i as f64),
+                (v @ Val::Real(_), Affinity::Real) => v,
+                _ => return Err(Unsure),
+            }
+        }
     })
 }
 
@@ -1617,7 +1637,6 @@ mod tests {
             "(1, 2) = 3",
             "i NOT IS 5",
             "i NOT 5",
-            "(1, 2)",
             "0x12345678901234567",
         ] {
             assert!(resolve(sql, Place::Check).is_none(), "{sql}");
@@ -1627,6 +1646,9 @@ mod tests {
             assert_eq!(resolve(sql, Place::IndexKey).is_some(), index);
         }
         assert_eq!(resolve("lower(custom(i))", Place::Check).unwrap().unknown_function(), Some("custom"));
+        for sql in ["t = 'x' COLLATE mine", "CASE t COLLATE mine WHEN 'x' THEN 1 END", "t COLLATE mine IN ('x', 'y')"] {
+            assert_eq!(resolve(sql, Place::Check).unwrap().unknown_collation(), Some("MINE"), "{sql}");
+        }
     }
 
     struct Values<'a>(&'a [Val<'static>]);
@@ -1763,6 +1785,8 @@ mod tests {
                     return;
                 }
                 (Err(e), Some(_)) if e.to_string().contains("no such function") => return,
+                // Queries are refused for it, but not tables, which are compared elsewhere.
+                (Err(e), Some(_)) if e.to_string().contains("row value misused") => return,
                 // The name of the database only counts in queries.
                 (Err(e), Some(_)) if e.to_string().contains(".tab.") => return,
                 (t, o) => {

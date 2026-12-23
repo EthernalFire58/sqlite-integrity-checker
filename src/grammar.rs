@@ -2,12 +2,17 @@
 //! SQLite accepts it, and refused if SQLite refuses it.
 
 use crate::query;
-use crate::schema::Table;
+use crate::schema::{Table, virtual_table};
 use crate::value::Encoding;
 use rayon::prelude::*;
 use rusqlite::Connection;
 
 const BASE: &str = "CREATE TABLE u(a, b, c); CREATE VIEW v AS SELECT 1 AS a, 2 AS b;";
+
+/// Tests of the tests run this thousands of times, and make it shorter.
+fn limited(depth: u32) -> u32 {
+    std::env::var("GRAMMAR_LIMIT").map_or(depth, |d| depth.min(d.parse().unwrap()))
+}
 
 /// Fills the gap in the template with all sequences of up to `GRAMMAR_DEPTH` words.
 fn compare(template: &str, words: &str, ours: impl Fn(&str) -> bool + Sync) {
@@ -21,6 +26,7 @@ fn phrases(template: &str, words: &str, depth: u32, ours: impl Fn(&str) -> bool 
 }
 
 fn fill(template: &str, words: Vec<&str>, by: &str, depth: u32, ours: impl Fn(&str) -> bool + Sync) {
+    let depth = limited(depth);
     let total: usize = (0..=depth).map(|n| words.len().pow(n)).sum();
     let results: Vec<_> = (0..total)
         .into_par_iter()
@@ -63,7 +69,7 @@ fn fill(template: &str, words: Vec<&str>, by: &str, depth: u32, ours: impl Fn(&s
     println!("{template}: {total} definitions, {accepted} accepted by SQLite, {} differ", wrong.len());
     let some: Vec<_> = wrong.iter().step_by(1 + wrong.len() / 25).collect();
     assert!(wrong.is_empty(), "{} of {total} differ: {some:#?}", wrong.len());
-    assert!(accepted > 0 && accepted < total);
+    assert!((accepted > 0 && accepted < total) || limited(4) < 4);
 }
 
 /// The type, name and table that belong into the schema with a definition that we accept.
@@ -100,9 +106,10 @@ fn read(sql: &str) -> Result<(), String> {
     run().map_err(|e: rusqlite::Error| e.to_string())
 }
 
-/// Whether SQLite reads this but would not have written it, so that we may call it unknown.
+/// Whether SQLite reads this but would not have written it, or cannot check such a database itself,
+/// so that we may call it unknown.
 fn never_written(c: &Connection, sql: &str) -> bool {
-    let fails = c.execute_batch(&format!("BEGIN; {sql}")).is_err();
+    let fails = c.execute_batch(&format!("BEGIN; {sql}")).is_err() || c.prepare("PRAGMA integrity_check").is_err();
     let _ = c.execute_batch("ROLLBACK");
     // Whatever follows a semicolon is ignored, and not stored either.
     fails || !sql.contains("BEGIN") && sql.find(';').is_some_and(|i| i + 1 < sql.len())
@@ -281,10 +288,7 @@ fn row_values() {
     let values = "(1, 2)|(1)|1|((1, 2))|(1, 2, 3)|,|(SELECT 1, 2)|(|)|a|+";
     for left in ["(1, 2)", "((1, 2))", "(1)", "1", "+(1, 2)", "(1, 2) COLLATE x", "(SELECT 1, 2)", "(1, 2) NOT"] {
         phrases(&format!("CREATE VIEW w AS SELECT {left} IN (...)"), values, 3, view);
-        // In a table, rows compared with single values are an error as soon as one is written.
-        if ["(1, 2)", "((1, 2))", "(1, 2) NOT"].contains(&left) {
-            phrases(&format!("CREATE TABLE t(a, b CHECK ({left} IN (...)))"), values, 3, table);
-        }
+        phrases(&format!("CREATE TABLE t(a, b CHECK ({left} IN (...)))"), values, 3, table);
     }
     phrases("CREATE VIEW w AS VALUES ...", "(1, 2)|(1)|,|((1, 2))|UNION|SELECT 1|SELECT 1, 2|ORDER BY 1|ALL", 4, view);
     phrases("CREATE VIEW w(...) AS SELECT 1", "a|b|,|'a'|c COLLATE x|DESC|rowid", 4, view);
@@ -307,7 +311,40 @@ fn forgotten_parts() {
     phrases("CREATE TABLE t(a DEFAULT (...))", words, 4, table);
     phrases("CREATE INDEX i ON u(...)", words, 4, index);
     phrases("CREATE INDEX i ON u(a) WHERE ...", words, 4, index);
-    // Strings are names of columns in some places.
+}
+
+/// Rows are compared with rows of the same size.
+#[test]
+fn comparisons_of_rows() {
+    let words = "=|IS|IS NOT|<|BETWEEN|AND|(1, 2)|((1, 2))|(1, 2, 3)|1|(SELECT 1, 2)|IN|NOT|OR|(a, a)";
+    phrases("CREATE TABLE t(a CHECK ((1, 2) ...))", words, 4, table);
+    phrases("CREATE TABLE t(a CHECK (1 ...))", words, 4, table);
+    let words = "(1, 2)|((1, 2), 1)|a|1|lower(|CASE|WHEN|THEN|ELSE|END|)|IS NULL|COLLATE nocase|+|IN|=";
+    phrases("CREATE TABLE t(a CHECK (...))", words, 4, table);
+    phrases("CREATE INDEX i ON u(...)", words, 4, index);
+    phrases("CREATE INDEX i ON u(a) WHERE ...", words, 4, index);
+    phrases("CREATE TABLE t(a, b AS (...))", words, 4, table);
+    let words = "length(1, 2)|(length(1, 2), 1)|(1, 2)|IN (SELECT 1)|IN u|IN ((1, 2))|IN (1)|IN ()|AND|0|IS NULL|(SELECT 1)|EXISTS (SELECT 1)";
+    phrases("CREATE TABLE t(a CHECK (...))", words, 4, table);
+    phrases("CREATE TABLE t(a DEFAULT (...))", words, 4, table);
+}
+
+/// What only aggregate functions can have, and what is refused in the parameters of virtual tables.
+#[test]
+fn arguments() {
+    let words = "DISTINCT|ALL|a|,|ORDER BY a|*|)|FILTER (WHERE a)|OVER ()|OVER w|1|NULL|count(";
+    for function in ["lower", "max", "random", "custom"] {
+        phrases(&format!("CREATE TABLE t(a CHECK ({function}(... ))"), words, 4, table);
+    }
+    phrases("CREATE VIEW w AS SELECT max(... FROM u", words, 4, view);
+    let words = "m|(|)|,|'a'|\"b\"|'c|#|\u{1}|@|/*|--\n|;|x'1'|0x|:|!|$|IF";
+    phrases("CREATE VIRTUAL TABLE w USING ...", words, 4, |sql| virtual_table(sql).is_some());
+    phrases("CREATE VIRTUAL TABLE w USING m(...)", words, 4, |sql| virtual_table(sql).is_some());
+}
+
+/// Strings are names of columns in some places.
+#[test]
+fn strings_as_names() {
     let words = "'a'|\"a\"|a|'nope'|COLLATE nocase|COLLATE 'rtrim'|(|)|,|DESC|+|1";
     phrases("CREATE INDEX i ON u(...)", words, 4, index);
     phrases("CREATE TABLE t(a, UNIQUE (...))", words, 4, table);
@@ -343,7 +380,7 @@ fn meaning_of_keys() {
         format!("CREATE TABLE t({columns}, PRIMARY KEY (b, ...)) WITHOUT ROWID"),
         format!("CREATE TABLE t({columns}, UNIQUE (...), PRIMARY KEY (c, b, c)) WITHOUT ROWID"),
     ];
-    let total: usize = (0..=4).map(|n| words.len().pow(n)).sum();
+    let total: usize = (0..=limited(4)).map(|n| words.len().pow(n)).sum();
     let results: Vec<(usize, Vec<String>)> = templates
         .par_iter()
         .flat_map(|t| (0..total).into_par_iter().chunks(2048).map(move |c| (t, c)))
@@ -409,7 +446,97 @@ fn meaning_of_keys() {
     let wrong: Vec<_> = results.into_iter().flat_map(|r| r.1).collect();
     println!("keys: {} definitions, {compared} accepted and compared, {} differ", total * templates.len(), wrong.len());
     assert!(wrong.is_empty(), "{} differ: {:#?}", wrong.len(), &wrong[..wrong.len().min(40)]);
-    assert!(compared > 4000);
+    assert!(compared > 4000 || limited(4) < 4);
+}
+
+/// The type of columns, their affinity, and what else counts when their values are read.
+#[test]
+fn meaning_of_columns() {
+    use crate::expr::Affinity;
+    use crate::schema::Generated;
+    let words = "INTEGER|INT|TEXT|'q'|\"REAL\"|[BLOB]|GENERATED|ALWAYS|\"ALWAYS\"|AS (1)|NOT NULL|PRIMARY KEY|DESC|UNIQUE|DEFAULT 1|\
+                 /**/|COLLATE rtrim|STORED|(1)|ANY|CHAR";
+    let words: Vec<&str> = words.split('|').map(str::trim).collect();
+    let templates =
+        ["CREATE TABLE t(a ..., b INT)", "CREATE TABLE t(a ..., b INT) STRICT", "CREATE TABLE t(a ...) WITHOUT ROWID"];
+    let depth = std::env::var("GRAMMAR_DEPTH").map_or(limited(4), |d| d.parse::<u32>().unwrap().max(4));
+    let total: usize = (0..=depth).map(|n| words.len().pow(n)).sum();
+    let results: Vec<(usize, Vec<String>)> = templates
+        .par_iter()
+        .flat_map(|t| (0..total).into_par_iter().chunks(2048).map(move |c| (t, c)))
+        .map(|(template, chunk)| {
+            let c = Connection::open_in_memory().unwrap();
+            let (mut compared, mut wrong) = (0, vec![]);
+            for mut i in chunk {
+                let (mut n, mut size) = (0, 1);
+                while i >= size {
+                    i -= size;
+                    size *= words.len();
+                    n += 1;
+                }
+                let mut gap = vec![];
+                for _ in 0..n {
+                    gap.push(words[i % words.len()]);
+                    i /= words.len();
+                }
+                let sql = template.replace("...", &gap.join(" "));
+                let ours = Table::parse(&sql, Encoding::Utf8, true);
+                if c.execute_batch(&sql).is_err() {
+                    if ours.is_some() {
+                        wrong.push(format!("{sql}: refused by SQLite"));
+                    }
+                    continue;
+                }
+                let Some(ours) = ours else {
+                    wrong.push(format!("{sql}: refused here"));
+                    c.execute_batch("DROP TABLE t").unwrap();
+                    continue;
+                };
+                let theirs: (String, bool, bool, i64, bool) = c
+                    .query_row(
+                        "SELECT upper(x.type), x.\"notnull\", x.pk, x.hidden,
+                                x.pk AND NOT l.wr AND NOT EXISTS (SELECT 1 FROM pragma_index_list('t') WHERE origin = 'pk')
+                         FROM pragma_table_xinfo('t') x, pragma_table_list('t') l WHERE x.name = 'a'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .unwrap();
+                // SQLite names the affinities of what is selected.
+                c.execute_batch("CREATE TABLE z AS SELECT a FROM t").unwrap();
+                let affinity: String = c.query_row("SELECT type FROM pragma_table_info('z')", [], |r| r.get(0)).unwrap();
+                c.execute_batch("DROP TABLE z; DROP TABLE t").unwrap();
+                let a = &ours.cols[0];
+                let name = match a.affinity {
+                    Affinity::Blob => "",
+                    Affinity::Text => "TEXT",
+                    Affinity::Numeric => "NUM",
+                    Affinity::Integer => "INT",
+                    Affinity::Real => "REAL",
+                };
+                let hidden = match a.generated {
+                    Generated::No => 0,
+                    Generated::Virtual => 2,
+                    Generated::Stored => 3,
+                };
+                let pk = ours.rowid_alias.is_some() || ours.constraints.iter().any(|k| k.primary);
+                let here = (a.strict_type.clone(), a.not_null, pk, hidden, ours.rowid_alias.is_some());
+                compared += 1;
+                if here != theirs || name != affinity {
+                    wrong.push(format!("{sql}: here {here:?} {name:?}, SQLite {theirs:?} {affinity:?}"));
+                }
+            }
+            (compared, wrong)
+        })
+        .collect();
+    let compared: usize = results.iter().map(|r| r.0).sum();
+    let wrong: Vec<_> = results.into_iter().flat_map(|r| r.1).collect();
+    println!(
+        "columns: {} definitions, {compared} accepted and compared, {} differ",
+        total * templates.len(),
+        wrong.len()
+    );
+    assert!(wrong.is_empty(), "{} differ: {:#?}", wrong.len(), &wrong[..wrong.len().min(40)]);
+    assert!(compared > 4000 || limited(4) < 4);
 }
 
 /// The value of a column in a row that is older than the column. Whatever is computed here must be
@@ -421,11 +548,11 @@ fn defaults() {
     use crate::value::Val;
     use rusqlite::types::ValueRef;
     let words = "-|+|~|5|0|1.5|5.0|1_0|0x10|0x8000000000000000|0x12345678901234567|9223372036854775808|99999999999999999999|\
-                 '12'|' 3.0'|'x'|'0x5'|x'3132'|NULL|TRUE|\"true\"|b|CURRENT_TIME|(|)|CAST(|AS TEXT)|AS INT)|AS REAL)|AS BLOB)|\
+                 '12'|' 3.0'|'x'|'0x5'|'0'|'-0'|'-0.0'|0.0|x'3132'|NULL|TRUE|\"true\"|b|CURRENT_TIME|(|)|CAST(|AS TEXT)|AS INT)|AS REAL)|AS BLOB)|\
                  IS NULL|IS NOT NULL|IN ()|NOT IN ()|AND|OR|COLLATE nocase|f(1)|NOT";
     let mut words: Vec<&str> = words.split('|').map(str::trim).filter(|w| !w.is_empty()).collect();
     words.push("||");
-    let depth = std::env::var("GRAMMAR_DEPTH").map_or(3, |d| d.parse().unwrap());
+    let depth = std::env::var("GRAMMAR_DEPTH").map_or(limited(3), |d| d.parse().unwrap());
     let total: usize = (0..=depth).map(|n| words.len().pow(n)).sum();
     let types = ["", "TEXT", "INT", "REAL", "NUMERIC", "BLOB"];
     let places: Vec<_> = types
@@ -517,7 +644,7 @@ fn defaults() {
         wrong.len()
     );
     assert!(wrong.is_empty(), "{} differ: {:#?}", wrong.len(), &wrong[..wrong.len().min(40)]);
-    assert!(unsure * 20 < computed);
+    assert!(unsure * 20 < computed || limited(3) < 3);
 }
 
 /// How many of everything are too many? What SQLite has no limit for, we must not refuse either.
@@ -530,6 +657,7 @@ fn numbers() {
         ("CREATE VIEW w AS SELECT ...", "1", ",", view as Ours),
         ("CREATE VIEW w AS SELECT f(...)", "1", ",", view),
         ("CREATE VIEW w AS SELECT sum(1 ORDER BY ...)", "1", ",", view),
+        ("CREATE VIEW w AS SELECT random(ORDER BY ...)", "1", ",", view),
         ("CREATE VIEW w AS SELECT 1 IN (...)", "1", ",", view),
         ("CREATE VIEW w AS SELECT (1, 1) IN (...)", "(1, 1)", ",", view),
         ("CREATE VIEW w AS SELECT (...)", "1", ",", view),

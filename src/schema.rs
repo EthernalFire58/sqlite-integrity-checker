@@ -281,7 +281,10 @@ impl Builder {
         if index >= MAX_COLUMNS || self.col(&name).is_some() {
             return None;
         }
-        let ty = column_type(c)?;
+        let (ty, dropped) = column_type(c)?;
+        if strict && dropped {
+            return None;
+        }
         let affinity = match ty.to_ascii_uppercase().as_str() {
             "" => Affinity::Blob,
             "ANY" if strict => Affinity::Blob,

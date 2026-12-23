@@ -337,10 +337,8 @@ pub fn text_to_number(utf8: &[u8]) -> Option<Val<'static>> {
     let s = std::str::from_utf8(utf8).ok()?;
     let s = s.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
     let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
-    if !digits.starts_with(|c: char| c.is_ascii_digit() || c == '.')
-        || !digits.contains(|c: char| c.is_ascii_digit())
-        || digits.contains(|c: char| !matches!(c, '0'..='9' | '.' | 'e' | 'E' | '+' | '-'))
-    {
+    // Rust also knows inf and nan.
+    if !digits.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
         return None;
     }
     if let Ok(i) = s.parse::<i64>() {
