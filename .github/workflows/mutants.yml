@@ -1,0 +1,52 @@
+# Tests of the tests: breaks the program in some 2,000 ways, one at a time, and lists those that no
+# test noticed.
+name: Mutation tests
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/mutants.yml, tests/mutants.sh, .cargo/*]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo install cargo-mutants --version 27.1.0 --locked
+      - run: tests/mutants.sh ${{ matrix.shard }}/16
+      - uses: actions/upload-artifact@v5
+        with:
+          name: shard-${{ matrix.shard }}
+          path: target/mutants/*.txt
+
+  summary:
+    needs: mutants
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v6
+        with: { path: shards }
+      - run: |
+          cd shards
+          for kind in caught timeout missed unviable; do
+            cat */$kind.txt | sort -u > ../$kind.txt
+          done
+          cd ..
+          {
+            echo "| Result | Changes |"
+            echo "|---|---|"
+            echo "| noticed by the tests | $(cat caught.txt | wc -l) |"
+            echo "| endless loop or far too slow | $(cat timeout.txt | wc -l) |"
+            echo "| **not noticed** | $(cat missed.txt | wc -l) |"
+            echo "| do not compile | $(cat unviable.txt | wc -l) |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat missed.txt | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
