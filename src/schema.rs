@@ -3,8 +3,8 @@
 //! `None` means that SQLite would refuse the definition, or, rarely, that it uses something
 //! which is not supported here.
 
-use crate::expr::{Affinity, Ast, ColInfo, Expr, Place, Scope, apply_affinity, type_name};
-use crate::sql::{Cur, Quote, Tok, tokenize};
+use crate::expr::{Affinity, Ast, ColInfo, Expr, Place, Scope, apply_affinity, column_type};
+use crate::sql::{Cur, Quote, Tok, is_join_word, tokenize};
 use crate::value::{Coll, Encoding, Val};
 use std::borrow::Cow;
 
@@ -282,7 +282,7 @@ impl Builder {
         if self.col(&name).is_some() {
             return None;
         }
-        let ty = type_name(c)?;
+        let ty = column_type(c)?;
         let affinity = match ty.to_ascii_uppercase().as_str() {
             "" => Affinity::Blob,
             "ANY" if strict => Affinity::Blob,
@@ -416,6 +416,9 @@ fn default(c: &mut Cur, aff: Affinity, enc: Encoding) -> Option<Default> {
     {
         // DEFAULT name means the string 'name'.
         c.name()?;
+        if *q == Quote::None && is_join_word(n) {
+            return None;
+        }
         Ast::Name(n.clone(), *q).literal(enc).or_else(|| Some(Val::Text(Cow::Owned(enc.encode(n)))))
     } else {
         Ast::signed_term(c)?.literal(enc)

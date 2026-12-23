@@ -3,6 +3,8 @@
 mod btree;
 mod check;
 mod expr;
+#[cfg(test)]
+mod grammar;
 mod hash;
 mod like;
 mod pager;

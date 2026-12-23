@@ -334,7 +334,7 @@ pub fn compare(variants: &[(String, Vec<u8>)]) -> usize {
             let theirs = sqlite_verdict(&t.0);
             let ok = ours.as_ref().is_ok_and(|o| o.0);
             // SQLite overlooks these, although its documentation rules them out.
-            let reserved = |e: &Vec<String>| e.iter().all(|e| e.contains("reserved serial type"));
+            let reserved = |e: &Vec<String>| !e.is_empty() && e.iter().all(|e| e.contains("reserved serial type"));
             let stricter = ours.as_ref().is_ok_and(|o| !o.0 && reserved(&o.1));
             let different = ok != (theirs == Ok(vec![])) && !stricter;
             (ok, different.then(|| format!("{what}: SQLite: {theirs:?}, here: {ours:?}")))

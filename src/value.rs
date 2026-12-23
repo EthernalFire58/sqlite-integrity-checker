@@ -57,14 +57,20 @@ impl Val<'_> {
         match self {
             Val::Null => Val::Null,
             Val::Int(i) => Val::Int(*i),
+            Val::Real(r) if r.is_nan() => Val::Null,
             Val::Real(r) => Val::Real(*r),
             Val::Text(t) => Val::Text(Cow::Borrowed(t)),
             Val::Blob(t) => Val::Blob(Cow::Borrowed(t)),
         }
     }
 
+    /// NaN counts as NULL. Only values that come directly from a record can be NaN.
     pub fn is_null(&self) -> bool {
-        matches!(self, Val::Null)
+        match self {
+            Val::Null => true,
+            Val::Real(r) => r.is_nan(),
+            _ => false,
+        }
     }
 
     /// Feeds a canonical form to the hasher: numerically equal values hash alike,
@@ -76,6 +82,7 @@ impl Val<'_> {
             Val::Int(i) => h.int(1, *i as u64),
             Val::Real(r) => match real_as_int(*r) {
                 Some(i) => h.int(1, i as u64),
+                None if r.is_nan() => h.int(0, 0),
                 None => h.int(2, r.to_bits()),
             },
             Val::Text(t) => h.bytes(3, t),
@@ -87,6 +94,7 @@ impl Val<'_> {
         match self {
             Val::Null => "NULL".into(),
             Val::Int(i) => i.to_string(),
+            Val::Real(r) if r.is_nan() => "NULL".into(),
             Val::Real(r) => format!("{r:?}"),
             Val::Text(t) => {
                 let s = enc.decode(t);
@@ -179,17 +187,17 @@ pub fn compare(a: &Val, b: &Val, coll: &Coll, enc: Encoding) -> Option<Ordering>
     use Val::*;
     fn class(v: &Val) -> u8 {
         match v {
-            Null => 0,
-            Int(_) | Real(_) => 1,
+            _ if v.is_null() => 0,
+            Null | Int(_) | Real(_) => 1,
             Text(_) => 2,
             Blob(_) => 3,
         }
     }
     Some(match (a, b) {
         (Int(x), Int(y)) => x.cmp(y),
-        (Real(x), Real(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
-        (Int(x), Real(y)) => cmp_int_real(*x, *y),
-        (Real(x), Int(y)) => cmp_int_real(*y, *x).reverse(),
+        (Real(x), Real(y)) if !x.is_nan() && !y.is_nan() => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (Int(x), Real(y)) if !y.is_nan() => cmp_int_real(*x, *y),
+        (Real(x), Int(y)) if !x.is_nan() => cmp_int_real(*y, *x).reverse(),
         (Text(x), Text(y)) => return coll.cmp(x, y, enc),
         (Blob(x), Blob(y)) => x.cmp(y),
         _ => class(a).cmp(&class(b)),
@@ -279,12 +287,9 @@ fn decode<'p, 'a>(
             9 => Val::Int(1),
             _ => {
                 if let Some(b) = b.first_chunk() {
-                    let r = f64::from_be_bytes(*b);
-                    // SQLite takes NaN for NULL.
-                    out.push(match r {
-                        _ if t == 6 => Val::Int(i64::from_be_bytes(*b)),
-                        r if r.is_nan() => Val::Null,
-                        r => Val::Real(r),
+                    out.push(match t {
+                        6 => Val::Int(i64::from_be_bytes(*b)),
+                        _ => Val::Real(f64::from_be_bytes(*b)),
                     });
                     continue;
                 }
@@ -320,10 +325,8 @@ pub fn text_to_number(utf8: &[u8]) -> Option<Val<'static>> {
     if let Ok(i) = s.parse::<i64>() {
         return Some(Val::Int(i));
     }
+    // What is too large becomes infinity, which is a number too.
     let r: f64 = s.parse().ok()?;
-    if !r.is_finite() {
-        return None;
-    }
     Some(real_as_int(r).map_or(Val::Real(r), Val::Int))
 }
 
@@ -348,6 +351,66 @@ mod tests {
         assert_eq!(c(Val::Int(1), Val::Real(1.5)), Ordering::Less);
         assert_eq!(c(Val::Int(-1), Val::Real(-1.5)), Ordering::Greater);
         assert_eq!(c(Val::Real(2.0), Val::Int(2)), Ordering::Equal);
+    }
+
+    /// All short texts from the characters that numbers have, and some very long ones.
+    #[test]
+    fn numeric_text_equals_sqlite() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE t(a NUMERIC); INSERT INTO t VALUES (0)").unwrap();
+        let mut put = c.prepare("UPDATE t SET a = ? RETURNING a").unwrap();
+        let mut texts = vec![String::new()];
+        let mut from = 0;
+        for _ in 0..5 {
+            let to = texts.len();
+            for i in from..to {
+                for ch in "019.eE+- \tx".chars() {
+                    texts.push(format!("{}{ch}", texts[i]));
+                }
+            }
+            from = to;
+        }
+        for n in [15, 16, 17, 18, 19, 20, 21, 300, 307, 308, 309, 310, 400, 5000] {
+            for digit in ["1", "9", "0"] {
+                let long = digit.repeat(n);
+                texts.extend([long.clone(), format!("-{long}"), format!("{long}.5"), format!("0.{long}")]);
+                texts.extend([
+                    format!("{long}e-{n}"),
+                    format!("1{}", "0".repeat(n)),
+                    format!("1e{n}"),
+                    format!("-1e-{n}"),
+                ]);
+            }
+        }
+        for near in 0..20 {
+            texts.extend([format!("{}", (1u64 << 63) - 10 + near), format!("-{}", (1u64 << 63) - 10 + near)]);
+            texts.extend([format!("{}.0", (1u64 << 53) - 10 + near), format!("1e{}", 99_999_999_990 + near)]);
+        }
+        let (mut numbers, mut wrong) = (0, vec![]);
+        for t in &texts {
+            use rusqlite::types::Value;
+            let theirs: Value = put.query_row([t], |r| r.get(0)).unwrap();
+            let same = match (&theirs, text_to_number(t.as_bytes())) {
+                (Value::Text(_), None) => true,
+                (Value::Integer(a), Some(Val::Int(b))) => *a == b,
+                // The same number, but another type; see `apply_affinity`.
+                (Value::Real(a), Some(Val::Int(b))) => *a == b as f64 && (b == 0 || b == i64::MIN),
+                // The last digit is known to differ between versions of SQLite; see `portable_decimal`.
+                (Value::Real(a), Some(Val::Real(b))) => *a == b || (a / b - 1.0).abs() < 1e-15,
+                _ => false,
+            };
+            if !same {
+                wrong.push(format!("{t:?}: SQLite {theirs:?}, here {:?}", text_to_number(t.as_bytes())));
+            }
+            numbers += u32::from(!matches!(theirs, Value::Text(_)));
+        }
+        assert!(
+            wrong.is_empty(),
+            "{}: {:#?}",
+            wrong.len(),
+            wrong.iter().step_by(1 + wrong.len() / 40).collect::<Vec<_>>()
+        );
+        assert!(numbers > 5000 && texts.len() > 150_000, "{numbers} of {}", texts.len());
     }
 
     #[test]

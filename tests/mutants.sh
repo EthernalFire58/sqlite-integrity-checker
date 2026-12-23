@@ -5,6 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export LC_ALL=C
+# A broken program may never stop asking for memory or writing.
+ulimit -v 6000000 -f 4000000
 out=target/mutants
 rm -rf $out
 mkdir -p $out

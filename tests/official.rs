@@ -118,7 +118,13 @@ fn same_verdict_after_damage() {
             return;
         }
         for i in 0..rounds {
-            let hash = name.bytes().fold(seed << 8 | i, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+            // Without the directory, so that the same seed does the same everywhere.
+            let hash = name
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .bytes()
+                .fold(seed << 8 | i, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
             let mut b = bytes.to_vec();
             if i % 2 == 0 {
                 damage(&mut Rng(hash), &mut b)

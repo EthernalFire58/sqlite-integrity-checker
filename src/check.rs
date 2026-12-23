@@ -174,12 +174,17 @@ impl Plan {
     }
 
     fn hash_entry(&self, rec: &[Val]) -> Hashes {
+        // Values that compare equal may be stored in different ways, except for the rowid: 1.0 is none.
+        const BAD: Val = Val::Null;
+        let wrong = |s: &Src, v: &Val| matches!(s, Src::Rowid) && !matches!(v, Val::Int(_));
         if self.plain {
             let mut h = Hash::new();
-            rec.iter().take(self.src.len()).for_each(|v| v.hash_into(&mut h));
+            for (s, v) in self.src.iter().zip(rec) {
+                if wrong(s, v) { &BAD } else { v }.hash_into(&mut h);
+            }
             return Hashes::plain(h);
         }
-        self.hashes(|i, _| rec.get(i).map(Val::borrow))
+        self.hashes(|i, s| rec.get(i).map(|v| if wrong(s, v) { BAD } else { v.borrow() }))
     }
 
     /// The hash of the entry this row should have, or `None` if it should have none.
@@ -264,6 +269,12 @@ impl Row<'_> {
         })
     }
 
+    fn is_number_as_text(&self, c: usize) -> bool {
+        let col = &self.table.cols[c];
+        let computed = col.expr.as_ref().map(|e| e.eval(self, self.enc));
+        col.affinity == Affinity::Text && matches!(computed, Some(Ok(Val::Int(_) | Val::Real(_))))
+    }
+
     fn label(&self) -> String {
         match self.table.primary().filter(|_| self.table.without_rowid) {
             Some(pk) => {
@@ -290,7 +301,7 @@ struct Typed {
     col: usize,
     stored: usize,
     /// Kinds of values that need no closer look, by [`kind`].
-    fine: [bool; 5],
+    fine: [bool; 6],
 }
 
 impl Typed {
@@ -298,8 +309,9 @@ impl Typed {
         let c = &t.cols[col];
         let stored = c.stored.filter(|_| t.rowid_alias != Some(col))?;
         let (number, text) = (c.affinity != Affinity::Text && !t.strict, !c.affinity.is_numeric() && !t.strict);
-        let fine = [!c.not_null, number, number, text, !t.strict];
-        (fine != [true; 5]).then_some(Typed { col, stored, fine })
+        // NaN is NULL, but in a type that is not allowed for it.
+        let fine = [!c.not_null, number, number, text, !t.strict, !c.not_null && number];
+        (fine != [true; 6]).then_some(Typed { col, stored, fine })
     }
 }
 
@@ -308,7 +320,7 @@ fn kind(v: &Val) -> usize {
     match v {
         Val::Null => 0,
         Val::Int(_) => 1,
-        Val::Real(_) => 2,
+        Val::Real(r) => 2 + 3 * usize::from(r.is_nan()),
         Val::Text(_) => 3,
         Val::Blob(_) => 4,
     }
@@ -333,7 +345,7 @@ impl TableVisit<'_> {
 
     fn value_error(&self, col: usize, v: &Val) -> Option<String> {
         let c = &self.table.cols[col];
-        if v.is_null() {
+        if v.is_null() && (c.not_null || matches!(v, Val::Null)) {
             return c.not_null.then(|| "NULL value".into());
         }
         if self.table.strict {
@@ -385,6 +397,8 @@ impl Visit for TableVisit<'_> {
         for &c in &self.virtuals {
             match row.value(c) {
                 Ok(v) => fail(c, self.value_error(c, &v)),
+                // Which text it becomes is uncertain, but not that it is text.
+                Err(Unsure) if row.is_number_as_text(c) => {}
                 Err(Unsure) => self.unsure_virtual.store(true, Relaxed),
             }
         }

@@ -153,3 +153,84 @@ fn names_and_targets() {
     println!("{} variants, {sound} of them sound", variants.len());
     assert!(sound > 20 && sound < variants.len() / 2);
 }
+
+/// Names with that of a database, functions and collations: what a definition may refer to.
+#[test]
+fn references() {
+    let base = "CREATE TABLE u(a, b); CREATE TABLE \"main\"(a, b); CREATE VIEW x AS SELECT 1 AS a; \
+                CREATE TRIGGER y AFTER INSERT ON u BEGIN SELECT 1; END; CREATE INDEX z ON u(b);";
+    let mut variants = vec![];
+    for db in ["", "main.", "MAIN.", "\"main\".", "'main'.", "[main] . ", "temp.", "u.", "x.", "main.main.", "."] {
+        for table in ["u", "main", "none", "sqlite_schema", "x"] {
+            for sql in [
+                format!("CREATE VIEW x AS SELECT a FROM {db}{table}"),
+                format!("CREATE VIEW x AS SELECT 1 FROM u, {db}{table} AS q"),
+                format!("CREATE VIEW x AS SELECT (SELECT 1 FROM {db}{table})"),
+                format!("CREATE VIEW x AS SELECT 1 IN {db}{table}"),
+                format!("CREATE VIEW x AS SELECT 1 FROM u JOIN u AS v ON 1 IN (SELECT a FROM {db}{table})"),
+                format!("CREATE VIEW x AS SELECT 1 FROM u ORDER BY (SELECT a FROM {db}{table})"),
+                format!("CREATE VIEW x AS SELECT 1 FROM u LIMIT (SELECT a FROM {db}{table})"),
+                format!("CREATE VIEW x AS WITH q AS (SELECT a FROM {db}{table}) SELECT a FROM q"),
+                format!("CREATE VIEW x AS SELECT a FROM u UNION SELECT a FROM {db}{table}"),
+                format!("CREATE VIEW x AS SELECT {db}{table}.a FROM u"),
+                format!("CREATE VIEW {db}x AS SELECT 1 AS a /* {table} */"),
+                format!("CREATE TRIGGER y AFTER INSERT ON {db}{table} BEGIN SELECT 1; END"),
+                format!("CREATE TRIGGER {db}y AFTER INSERT ON u BEGIN SELECT 1; END -- {table}"),
+                format!("CREATE TRIGGER y AFTER INSERT ON u WHEN new.a IN {db}{table} BEGIN SELECT 1; END"),
+                format!("CREATE TRIGGER y AFTER INSERT ON u BEGIN SELECT a FROM {db}{table}; END"),
+                format!("CREATE TRIGGER y AFTER INSERT ON u BEGIN DELETE FROM {db}{table}; END"),
+                format!("CREATE TRIGGER y AFTER INSERT ON u BEGIN INSERT INTO {db}{table} VALUES(1, 2); END"),
+                format!("CREATE TRIGGER y AFTER INSERT ON u BEGIN UPDATE {db}{table} SET a = 1; END"),
+                format!("CREATE TRIGGER y AFTER INSERT ON u BEGIN UPDATE u SET a = 1 FROM {db}{table}; END"),
+                format!("CREATE TRIGGER y AFTER INSERT ON u BEGIN UPDATE u SET a = 1 WHERE a IN {db}{table}; END"),
+                format!("CREATE INDEX z ON {db}{table}(b)"),
+                format!("CREATE INDEX {db}z ON u(b) -- {table}"),
+                format!("CREATE TABLE {db}u(a, b) -- {table}"),
+                format!("CREATE TABLE u(a, b, FOREIGN KEY(a) REFERENCES {db}{table}(a))"),
+            ] {
+                variants.push(sql);
+            }
+        }
+    }
+    for call in [
+        "none()",
+        "none(a)",
+        "max(a)",
+        "max(a, b)",
+        "abs(a)",
+        "abs(a, b)",
+        "a COLLATE none",
+        "a COLLATE nocase",
+        "random()",
+        "x'0'",
+        "?1",
+        "count(*)",
+    ] {
+        for sql in [
+            format!("CREATE VIEW x AS SELECT {call} AS a FROM u"),
+            format!("CREATE TRIGGER y AFTER INSERT ON u WHEN {call} BEGIN SELECT 1; END"),
+            format!("CREATE TRIGGER y AFTER INSERT ON u BEGIN SELECT {call}; END"),
+            format!("CREATE TRIGGER y AFTER INSERT ON u BEGIN UPDATE u SET a = {call}; END"),
+        ] {
+            variants.push(sql);
+        }
+    }
+    let variants: Vec<_> = variants
+        .into_iter()
+        .map(|sql| {
+            let kind = sql.split(' ').nth(1).unwrap().to_ascii_lowercase();
+            let name = match kind.as_str() {
+                "view" => "x",
+                "trigger" => "y",
+                "index" => "z",
+                _ => "u",
+            };
+            let new = sql.replace('\'', "''");
+            let b = file(&format!("{base} UPDATE sqlite_schema SET sql = '{new}' WHERE name = '{name}'"));
+            (sql, b)
+        })
+        .collect();
+    let sound = compare(&variants);
+    println!("{} variants, {sound} of them sound", variants.len());
+    assert!(sound > 100 && sound < variants.len() - 100);
+}

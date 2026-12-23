@@ -346,3 +346,147 @@ fn pages_without_cells() {
     // Unchanged ones, and page 1 above a single other page.
     assert_eq!(compare(&variants), 2 * 3 + 2);
 }
+
+/// Ways to store some value: serial type and bytes.
+type Stored = (u8, Vec<u8>);
+
+fn every_way(i: i64) -> Vec<Stored> {
+    let mut all = vec![];
+    for (kind, n) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 6), (6, 8)] {
+        if n == 8 || (i >> (8 * n - 1)) == i >> 63 {
+            all.push((kind, i.to_be_bytes()[8 - n..].to_vec()));
+        }
+    }
+    all.extend((0..=1).filter(|&x| x == i).map(|x| (8 + x as u8, vec![])));
+    all.push((7, (i as f64).to_be_bytes().to_vec()));
+    all
+}
+
+/// A leaf page with these cells, each a rowid (for tables) and the fields of a record.
+fn leaf(kind: u8, cells: &[(&[u8], &[&Stored])]) -> Vec<u8> {
+    let mut p = vec![0; PAGE];
+    let mut start = PAGE;
+    for (i, (rowid, fields)) in cells.iter().enumerate() {
+        let mut record = vec![fields.len() as u8 + 1];
+        record.extend(fields.iter().map(|f| f.0));
+        fields.iter().for_each(|f| record.extend(&f.1));
+        let mut cell = vec![record.len() as u8];
+        cell.extend(*rowid);
+        cell.extend(record);
+        // SQLite never makes a cell shorter than 4 bytes.
+        cell.resize(cell.len().max(4), 0);
+        start -= cell.len();
+        p[start..start + cell.len()].copy_from_slice(&cell);
+        set(&mut p, 8 + 2 * i, 2, start);
+    }
+    p[0] = kind;
+    set(&mut p, 3, 2, cells.len());
+    set(&mut p, 5, 2, start);
+    p
+}
+
+fn many_values() -> Vec<Stored> {
+    let mut values: Vec<Stored> =
+        [0, 1, -1, 300, 1 << 53, (1 << 53) + 1, i64::MAX].into_iter().flat_map(every_way).collect();
+    let real = |r: f64| (7, r.to_be_bytes().to_vec());
+    values.extend([real(-0.0), real(1.5), real(f64::NAN), real(-f64::NAN), real(f64::INFINITY)]);
+    values.extend([real(f64::NEG_INFINITY), real(9223372036854775808.0), real(-9223372036854775808.0)]);
+    values.extend([(0, vec![]), (12, vec![]), (13, vec![]), (14, vec![b'1']), (15, vec![b'1']), (15, vec![b'x'])]);
+    values.extend([(17, b"1.".to_vec()), (10, vec![]), (11, vec![])]);
+    values
+}
+
+/// The same value can be stored in several ways, as an integer of any size or as a floating point
+/// number. Everywhere all pairs: in the row, and in the entry of the index.
+#[test]
+fn every_way_to_store_a_value() {
+    let values = many_values();
+    let real = |r: f64| (7, r.to_be_bytes().to_vec());
+    let rowids: Vec<Stored> =
+        every_way(1).into_iter().chain(every_way(0)).chain([(0, vec![]), (15, vec![b'1'])]).collect();
+    let mut variants = vec![];
+    for ty in ["", "INTEGER", "REAL", "TEXT", "NUMERIC", "BLOB"] {
+        for without in [false, true] {
+            let sql = if without {
+                format!("CREATE TABLE t(k PRIMARY KEY, a {ty}) WITHOUT ROWID")
+            } else {
+                format!("CREATE TABLE t(a {ty})")
+            };
+            let b = file(
+                0,
+                &format!("{sql}; CREATE INDEX i ON t(a); INSERT INTO t(a) VALUES (1)")
+                    .replace("t(a) VALUES (1)", if without { "t VALUES (1, 1)" } else { "t VALUES (1)" }),
+            );
+            assert_eq!(b.len(), 3 * PAGE);
+            let mut add = |row: &Stored, entry: &Stored, key: &Stored, id: &Stored| {
+                let table = if without { leaf(10, &[(&[], &[key, row])]) } else { leaf(13, &[(&[1], &[row])]) };
+                let index = leaf(10, &[(&[], &[entry, id])]);
+                let what = format!("{ty:?} WITHOUT ROWID {without}: row {row:?} {key:?}, entry {entry:?} {id:?}");
+                variants.push((what, [&b[..PAGE], &table, &index].concat()));
+            };
+            let one = (9, vec![]);
+            for v in &values {
+                values.iter().for_each(|w| add(v, w, &one, &one));
+            }
+            for id in &rowids {
+                for v in [&one, &real(1.5), &(15, vec![b'x'])] {
+                    add(v, v, &one, id);
+                    add(v, v, id, id);
+                }
+            }
+        }
+    }
+    let sound = compare(&variants);
+    println!("{} variants, {sound} of them sound", variants.len());
+    assert!(sound > 500 && sound < variants.len() / 2);
+}
+
+/// Two entries of an index in both orders: which value comes first, and which are duplicates?
+#[test]
+fn order_of_stored_values() {
+    let values = many_values();
+    let (one, two) = ((9, vec![]), (1, vec![2]));
+    let mut variants = vec![];
+    for unique in ["", "UNIQUE"] {
+        for desc in ["", "DESC"] {
+            let b = file(
+                0,
+                &format!("CREATE TABLE t(a); CREATE {unique} INDEX i ON t(a {desc}); INSERT INTO t VALUES (1), (2)"),
+            );
+            for v in &values {
+                for w in &values {
+                    let table = leaf(13, &[(&[1], &[v]), (&[2], &[w])]);
+                    for (entries, order) in [([(v, &one), (w, &two)], "1, 2"), ([(w, &two), (v, &one)], "2, 1")] {
+                        let [(a, m), (c, n)] = entries;
+                        let index = leaf(10, &[(&[], &[a, m]), (&[], &[c, n])]);
+                        let what = format!("{unique} {desc}: {v:?}, {w:?} in the order {order}");
+                        variants.push((what, [&b[..PAGE], &table, &index].concat()));
+                    }
+                }
+            }
+        }
+    }
+    let sound = compare(&variants);
+    println!("{} variants, {sound} of them sound", variants.len());
+    assert!(sound > 500 && sound < variants.len() * 2 / 3);
+}
+
+/// Every stored form in columns with every kind of restriction.
+#[test]
+fn stored_values_and_types() {
+    let mut variants = vec![];
+    for strict in ["", "STRICT"] {
+        for ty in ["ANY", "INT", "INTEGER", "REAL", "TEXT", "BLOB"] {
+            for rule in ["", "NOT NULL", "CHECK (a > 0)", "CHECK (a IS NULL)", "CHECK (typeof(a) <> 'integer')"] {
+                let b = file(0, &format!("CREATE TABLE t(a {ty} {rule}) {strict}"));
+                for v in many_values() {
+                    let what = format!("{ty} {rule} {strict}: {v:?}");
+                    variants.push((what, [&b[..PAGE], &leaf(13, &[(&[1], &[&v])])].concat()));
+                }
+            }
+        }
+    }
+    let sound = compare(&variants);
+    println!("{} variants, {sound} of them sound", variants.len());
+    assert!(sound > 200 && sound < variants.len() * 3 / 4);
+}

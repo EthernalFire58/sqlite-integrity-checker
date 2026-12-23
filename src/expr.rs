@@ -266,10 +266,7 @@ impl Ast {
                 "in" => {
                     if !c.sym("(") {
                         // A table, or a function that returns one.
-                        c.name()?;
-                        if c.sym(".") {
-                            c.name()?;
-                        }
+                        query::table(c)?;
                         if c.sym("(") {
                             Ast::list(c, depth)?;
                         }
@@ -465,14 +462,18 @@ impl Ast {
 /// The words of a type and its arguments, if any.
 pub fn type_name(c: &mut Cur) -> Option<String> {
     let from = c.i;
-    // GENERATED could be a type, but SQLite takes it for the start of a constraint.
-    while !c.at("generated") && c.peek().is_some_and(|t| t.plain_name().is_some()) {
+    while c.peek().is_some_and(|t| t.plain_name().is_some()) {
         c.i += 1;
     }
     if c.i > from && c.sym("(") {
         for n in 0.. {
             let _ = c.sym("-") || c.sym("+");
+            let at = c.i;
             let Tok::Num(_) = c.next()? else { return None };
+            // Allowed in all other numbers.
+            if c.text(at).contains('_') {
+                return None;
+            }
             if n == 1 || !c.at_sym(",") {
                 break;
             }
@@ -480,12 +481,31 @@ pub fn type_name(c: &mut Cur) -> Option<String> {
         }
         c.need_sym(")")?;
     }
-    // Everything counts, even comments. But if it starts with a quoted part, SQLite drops the rest.
-    let text = c.text(from);
-    if text.starts_with(['"', '\'', '`', '[']) {
-        return c.t[from].plain_name().map(str::to_string);
+    Some(type_text(c, from))
+}
+
+/// The type of a column. SQLite reads GENERATED ALWAYS as a part of it, and then removes it.
+pub fn column_type(c: &mut Cur) -> Option<String> {
+    let from = c.i;
+    let ty = type_name(c)?;
+    let end = c.i;
+    if end >= from + 2 && c.t[end - 1].is_kw("always") && c.t[end - 2].is_kw("generated") {
+        c.i = end - 2;
+        let ty = type_text(c, from);
+        c.i = end;
+        return Some(ty);
     }
-    Some(text.to_string())
+    Some(ty)
+}
+
+/// Everything from token `from` counts, even comments. But if it starts with a quoted part, SQLite
+/// drops the rest.
+fn type_text(c: &Cur, from: usize) -> String {
+    let text = if c.i > from { c.text(from) } else { "" };
+    if text.starts_with(['"', '\'', '`', '[']) {
+        return c.t[from].plain_name().unwrap_or_default().to_string();
+    }
+    text.to_string()
 }
 
 fn as_bool(name: &str, q: Quote) -> Option<bool> {
@@ -886,6 +906,8 @@ pub fn apply_affinity<'a>(v: Val<'a>, a: Affinity, enc: Encoding) -> Result<Val<
         Val::Text(t) if a.is_numeric() => {
             let s = enc.decode(&t);
             match text_to_number(&s) {
+                // Negative zero stays a floating point number, but -0 is an integer.
+                Some(Val::Int(0)) if s.contains(&b'-') && s.iter().any(|c| b".eE".contains(c)) => Val::Real(-0.0),
                 Some(n) if portable_decimal(&String::from_utf8_lossy(&s)) => n,
                 Some(_) => return Err(Unsure),
                 None if s.contains(&0) => return Err(Unsure),
@@ -895,6 +917,7 @@ pub fn apply_affinity<'a>(v: Val<'a>, a: Affinity, enc: Encoding) -> Result<Val<
         Val::Int(i) if a == Affinity::Text => Val::Text(Cow::Owned(enc.encode(&i.to_string()))),
         // SQLite's way to print floats is not reproduced here.
         Val::Real(_) if a == Affinity::Text => return Err(Unsure),
+        Val::Real(r) if a.is_numeric() && r == 0.0 && r.is_sign_negative() => Val::Real(r),
         Val::Real(r) if a.is_numeric() => real_as_int(r).map_or(Val::Real(r), Val::Int),
         v => v,
     })

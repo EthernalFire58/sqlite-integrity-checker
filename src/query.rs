@@ -54,6 +54,7 @@ pub fn trigger(sql: &str) -> Option<Trigger> {
     c.need(&["on"])?;
     let mut table = c.name()?;
     if c.sym(".") {
+        // SQLite ignores the database here, because it once allowed any.
         table = c.name()?;
     }
     if c.kw("for") {
@@ -362,6 +363,17 @@ fn alias(c: &mut Cur) -> Option<()> {
     Some(())
 }
 
+/// The name of a table, perhaps with that of its database.
+pub fn table<'t>(c: &mut Cur<'t>) -> Option<&'t str> {
+    let name = c.name()?;
+    if !c.sym(".") {
+        return Some(name);
+    }
+    // Other databases cannot be meant: this one stands alone.
+    name.eq_ignore_ascii_case("main").then_some(())?;
+    c.name()
+}
+
 fn tables(c: &mut Cur, depth: u32) -> Option<()> {
     let mut first = true;
     loop {
@@ -376,13 +388,7 @@ fn tables(c: &mut Cur, depth: u32) -> Option<()> {
             c.need_sym(")")?;
             alias(c)?;
         } else {
-            let mut name = c.name()?;
-            if c.sym(".") {
-                // Other databases cannot be meant: this one stands alone.
-                name.eq_ignore_ascii_case("main").then_some(())?;
-                name = c.name()?;
-            }
-            let _ = name;
+            table(c)?;
             if c.sym("(") {
                 if !c.sym(")") {
                     exprs(c, depth)?;

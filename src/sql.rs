@@ -81,6 +81,10 @@ const RESERVED: [&str; 51] = [
 ];
 const RESERVED_TOO: [&str; 7] = ["using", "values", "when", "where", "except", "intersect", "union"];
 /// Allowed as names of things, but not as words of a type or collation.
+pub fn is_join_word(s: &str) -> bool {
+    listed(s, &JOIN)
+}
+
 const JOIN: [&str; 7] = ["cross", "full", "inner", "left", "natural", "outer", "right"];
 
 fn listed(word: &str, list: &[&str]) -> bool {
@@ -105,7 +109,7 @@ impl Tok {
     /// A word of a type name, or the name of a collation.
     pub fn plain_name(&self) -> Option<&str> {
         match self {
-            Tok::Id(s, Quote::None) if listed(s, &JOIN) || s.eq_ignore_ascii_case("indexed") => None,
+            Tok::Id(s, Quote::None) if is_join_word(s) || s.eq_ignore_ascii_case("indexed") => None,
             _ => self.name(),
         }
     }
