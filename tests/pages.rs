@@ -131,6 +131,25 @@ fn every_value_in_cells() {
     println!("{} variants, {sound} of them sound", variants.len());
 }
 
+#[test]
+fn every_value_in_the_file_header() {
+    let b = sample(0, "");
+    let mut variants = vec![];
+    for at in 0..100 {
+        for v in 0..256 {
+            let mut c = b.clone();
+            c[at] = v as u8;
+            variants.push((format!("header byte {at} = {v}, was {}", b[at]), c));
+        }
+    }
+    // The end of the file at any place, and more pages than the header says.
+    for len in (0..b.len()).step_by(61).chain((1..5).map(|n| b.len() - n * PAGE)) {
+        variants.push((format!("{len} of {} bytes", b.len()), b[..len].to_vec()));
+    }
+    let sound = compare(&variants);
+    println!("{} variants, {sound} of them sound", variants.len());
+}
+
 /// Free blocks must be in order, with at least four bytes between them.
 #[test]
 fn split_free_blocks() {
