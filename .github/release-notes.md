@@ -13,8 +13,8 @@ installed, and your database is only read, never modified.
 
 The programs are not signed with a paid developer certificate, so Windows and macOS may warn about an unknown
 developer. On macOS, `xattr -d com.apple.quarantine sqlite-parcheck` lifts the block. `SHA256SUMS` has the checksums,
-and `gh attestation verify FILE --repo EthernalFire58/sqlite-parcheck` proves that a file was built by GitHub from the
+and `gh attestation verify FILE --repo EthernalFire58/sqlite-integrity-checker` proves that a file was built by GitHub from the
 source code here.
 
 What is checked, what is not, and how it was tested is in the
-[README](https://github.com/EthernalFire58/sqlite-parcheck#readme).
+[README](https://github.com/EthernalFire58/sqlite-integrity-checker#readme).

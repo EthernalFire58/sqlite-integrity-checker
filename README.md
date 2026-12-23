@@ -12,11 +12,11 @@ SQLite takes 7 to 10 seconds.
 
 ## Install
 
-Download the program for your system from the [releases page](https://github.com/EthernalFire58/sqlite-parcheck/releases),
+Download the program for your system from the [releases page](https://github.com/EthernalFire58/sqlite-integrity-checker/releases),
 or build it with [Rust](https://rustup.rs):
 
 ```
-cargo install --git https://github.com/EthernalFire58/sqlite-parcheck
+cargo install --git https://github.com/EthernalFire58/sqlite-integrity-checker
 ```
 
 ## Use
@@ -116,7 +116,7 @@ collection of damaged databases that its developers keep from fuzzing. Then it c
 
 `Differ` would be a corrupt database called sound, or a sound one called corrupt. A single one fails the test. It takes
 about 5 minutes and runs on GitHub for every change to this repository, where you can read
-[its output](https://github.com/EthernalFire58/sqlite-parcheck/actions).
+[its output](https://github.com/EthernalFire58/sqlite-integrity-checker/actions).
 
 **2. Random damage.** The sound ones among these databases get random bytes overwritten, or letters of their definitions
 replaced, and both programs judge them again. In two runs with 229,900 such files,
@@ -132,7 +132,7 @@ the verdict must be that of SQLite each time, apart from a few kinds of damage t
 
 These tests have found many mistakes while this program was written, and all that were found are fixed. No test can prove
 that none are left. If you find a database where SQLite and this program disagree, please
-[open an issue](https://github.com/EthernalFire58/sqlite-parcheck/issues).
+[open an issue](https://github.com/EthernalFire58/sqlite-integrity-checker/issues).
 
 To run them yourself:
 

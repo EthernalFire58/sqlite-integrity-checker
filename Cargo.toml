@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 description = "Fast, multi-core integrity checker for SQLite databases: a parallel PRAGMA integrity_check, in safe Rust"
 license = "MIT"
-repository = "https://github.com/EthernalFire58/sqlite-parcheck"
+repository = "https://github.com/EthernalFire58/sqlite-integrity-checker"
 keywords = ["sqlite", "integrity-check", "corruption", "parallel", "database"]
 categories = ["command-line-utilities", "database"]
 
