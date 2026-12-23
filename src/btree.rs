@@ -2,7 +2,7 @@
 
 use crate::pager::{Db, PtrKind};
 use crate::report::Report;
-use crate::value::{Coll, Encoding, Val, be16, be32, compare, decode_record, varint};
+use crate::value::{Coll, Encoding, Val, be16, be32, compare, decode_record, payload_length, unneeded, varint};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -37,6 +37,10 @@ pub trait Visit: Sync {
     fn start(&self) -> Self::Acc;
     fn row(&self, acc: &mut Self::Acc, rowid: i64, rec: &[Val]);
     fn merge(&self, into: &mut Self::Acc, from: Self::Acc);
+    /// Whether the content of this value matters. If not, big ones may be passed as empty.
+    fn needs(&self, _value: usize) -> bool {
+        true
+    }
 }
 
 pub struct Walk<'a, V> {
@@ -47,6 +51,50 @@ pub struct Walk<'a, V> {
     pub visit: &'a V,
     /// False for a second pass over a tree already found to be sound.
     pub verify: bool,
+}
+
+/// A payload, apart from the big values at the given places, which nobody needs.
+type Payload<'p> = (Cow<'p, [u8]>, Vec<(usize, usize)>);
+
+/// Collects a payload that comes in pieces.
+struct Pieces {
+    len: usize,
+    /// How much has been read.
+    pos: usize,
+    kept: Vec<u8>,
+    /// Known once the header of the record is complete.
+    left_out: Option<Vec<(usize, usize)>>,
+}
+
+impl Pieces {
+    fn add(&mut self, piece: &[u8], needs: impl Fn(usize) -> bool) {
+        if self.left_out.is_none() {
+            self.kept.extend_from_slice(piece);
+            self.pos += piece.len();
+            self.left_out = unneeded(&self.kept, self.len, needs);
+            if self.left_out.as_ref().is_some_and(|l| !l.is_empty()) {
+                let all = std::mem::take(&mut self.kept);
+                self.pos = 0;
+                self.keep(&all);
+            } else if self.left_out.is_some() {
+                self.kept.reserve_exact(self.len - self.pos);
+            }
+        } else {
+            self.keep(piece);
+        }
+    }
+
+    fn keep(&mut self, piece: &[u8]) {
+        let end = self.pos + piece.len();
+        let mut at = self.pos;
+        for &(a, b) in self.left_out.iter().flatten() {
+            let (a, b) = (a.clamp(at, end), b.clamp(at, end));
+            self.kept.extend_from_slice(&piece[at - self.pos..a - self.pos]);
+            at = b;
+        }
+        self.kept.extend_from_slice(&piece[at - self.pos..]);
+        self.pos = end;
+    }
 }
 
 enum Key {
@@ -253,11 +301,11 @@ impl<V: Visit> Walk<'_, V> {
         if leaf { self.leaf(no, &page, t) } else { self.inner(no, depth, &page, t) }
     }
 
-    fn payload<'p>(&self, no: u32, data: &'p [u8], at: &mut usize, len: u64) -> Result<Cow<'p, [u8]>, String> {
+    fn payload<'p>(&self, no: u32, data: &'p [u8], at: &mut usize, len: u32) -> Result<Payload<'p>, String> {
         let u = self.db.usable;
         let min = (u - 12) * 32 / 255 - 23;
         let max = if matches!(self.kind, Kind::Rowid) { u - 35 } else { (u - 12) * 64 / 255 - 23 };
-        if len > u64::from(self.db.pages) * u as u64 {
+        if u64::from(len) > u64::from(self.db.pages) * u as u64 {
             return Err("payload is larger than the database".into());
         }
         let len = len as usize;
@@ -274,16 +322,18 @@ impl<V: Visit> Walk<'_, V> {
         let head = &data[*at..*at + local];
         *at = end;
         if len == local {
-            return Ok(Cow::Borrowed(head));
+            return Ok((Cow::Borrowed(head), vec![]));
         }
-        let mut out = Vec::with_capacity(len);
-        out.extend_from_slice(head);
+        let sorted = if let Kind::Index(o) = &self.kind { o.parts.len() } else { 0 };
+        let needs = |i| i < sorted || self.visit.needs(i);
+        let mut out = Pieces { len, pos: 0, kept: vec![], left_out: None };
+        out.add(head, needs);
         let mut next = be32(data, end - 4).unwrap_or(0);
         let mut from = (PtrKind::OverflowFirst, no);
         with_buf(|buf| {
             // Chains usually occupy consecutive pages: read ahead, more after each success.
             let (mut first, mut have, mut want) = (0, 0, 1);
-            while out.len() < len {
+            while out.pos < len {
                 if next == 0 {
                     return Err("overflow chain is too short".into());
                 }
@@ -293,7 +343,7 @@ impl<V: Visit> Walk<'_, V> {
                 }
                 if next < first || next - first >= have {
                     want = if have > 0 && next == first + have { want * 4 } else { 1 };
-                    let left = (len - out.len()).div_ceil(u - 4).min(BATCH / self.db.page_size) as u32;
+                    let left = (len - out.pos).div_ceil(u - 4).min(BATCH / self.db.page_size) as u32;
                     have = if self.db.can_batch() && next <= self.db.pages {
                         want.min(left).min(self.db.pages - next + 1).max(1)
                     } else {
@@ -304,14 +354,14 @@ impl<V: Visit> Walk<'_, V> {
                 }
                 let page = &buf[(next - first) as usize * self.db.page_size..];
                 from = (PtrKind::OverflowNext, next);
-                let take = (len - out.len()).min(u - 4);
-                out.extend_from_slice(&page[4..4 + take]);
+                let take = (len - out.pos).min(u - 4);
+                out.add(&page[4..4 + take], needs);
                 next = be32(page, 0).unwrap_or(0);
             }
             if next != 0 {
                 return Err("overflow chain is too long".into());
             }
-            Ok(Cow::Owned(out))
+            Ok((Cow::Owned(out.kept), out.left_out.unwrap_or_default()))
         })
     }
 
@@ -327,13 +377,18 @@ impl<V: Visit> Walk<'_, V> {
         let short = "cell extends off the end of the page";
         let data = &data[..self.db.usable];
         let mut at = start + if leaf { 0 } else { 4 };
-        let len = varint(data, &mut at).ok_or(short)?;
+        let len = payload_length(data, &mut at).ok_or(short)?;
         let rowid = match self.kind {
             Kind::Rowid => varint(data, &mut at).ok_or(short)? as i64,
             Kind::Index(_) => 0,
         };
-        let p = self.payload(no, data, &mut at, len)?;
-        decode_record(&p, matches!(self.kind, Kind::Index(_)), rec)?;
+        // SQLite reads the byte after an empty payload as the length of its header.
+        if len == 0 && matches!(self.kind, Kind::Rowid) && data.get(at) == Some(&0) {
+            rec.clear();
+            return Ok((rowid, at.max(start + 4)));
+        }
+        let (p, left_out) = self.payload(no, data, &mut at, len)?;
+        decode_record(&p, &left_out, matches!(self.kind, Kind::Index(_)), rec)?;
         if let Kind::Index(o) = &self.kind
             && (rec.len() < o.parts.len() || o.fields.is_some_and(|n| n != rec.len()))
         {

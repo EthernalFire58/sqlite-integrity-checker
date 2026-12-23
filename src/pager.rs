@@ -27,6 +27,10 @@ pub struct Db {
     wal: Option<(File, HashMap<u32, u64>)>,
     path: PathBuf,
     stamp: Stamp,
+    /// How many pages the header promises, if the file has fewer.
+    pub promised: Option<u32>,
+    /// The first page that is neither in the log nor completely in the file.
+    pub cut_at: Option<u32>,
     pub page_size: usize,
     /// Page size minus the reserved bytes at the end of each page.
     pub usable: usize,
@@ -55,6 +59,16 @@ fn read_at(f: &File, mut buf: &mut [u8], mut off: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Opens a file that belongs to the database, if it exists.
+fn open_sibling(p: &Path, suffix: &str) -> Result<Option<File>, String> {
+    match File::open(sibling(p, suffix)) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // It may hold changes that belong to the database.
+        Err(e) => Err(format!("cannot open the {suffix} file next to this one: {e}")),
+    }
+}
+
 fn sibling(p: &Path, suffix: &str) -> PathBuf {
     let mut s = p.as_os_str().to_owned();
     s.push(suffix);
@@ -81,7 +95,7 @@ struct Wal {
 
 /// Reads the WAL up to the last commit whose checksums are intact, as SQLite's recovery does.
 fn read_wal(path: &Path) -> Result<Option<Wal>, String> {
-    let Ok(file) = File::open(sibling(path, "-wal")) else { return Ok(None) };
+    let Some(file) = open_sibling(path, "-wal")? else { return Ok(None) };
     let err = |e: std::io::Error| format!("cannot read the write-ahead log: {e}");
     let len = file.metadata().map_err(err)?.len();
     let mut hdr = [0u8; 32];
@@ -145,30 +159,45 @@ fn read_wal(path: &Path) -> Result<Option<Wal>, String> {
 }
 
 /// A journal with a valid header means a crashed transaction that SQLite would roll back.
-fn has_hot_journal(path: &Path) -> bool {
+fn has_hot_journal(path: &Path) -> Result<bool, String> {
+    let Some(f) = open_sibling(path, "-journal")? else { return Ok(false) };
     let mut b = [0u8; 8];
-    File::open(sibling(path, "-journal")).is_ok_and(|f| read_at(&f, &mut b, 0).is_ok())
-        && b == [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]
+    match read_at(&f, &mut b, 0) {
+        Ok(()) => Ok(b == [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(format!("cannot read the rollback journal: {e}")),
+    }
 }
 
 impl Db {
     /// `Ok(None)` for an empty file, which is a valid empty database.
     pub fn open(path: &Path) -> Result<Option<Db>, String> {
+        // The log and the journal are next to the file itself, not next to links to it. On Windows, SQLite
+        // does not follow links.
+        let path = &if cfg!(unix) { path.canonicalize().map_err(|e| e.to_string())? } else { path.to_path_buf() };
         let stamp = stamp(path);
-        let file = File::open(path).map_err(|e| e.to_string())?;
-        let meta = file.metadata().map_err(|e| e.to_string())?;
-        if !meta.is_file() {
+        // Before it is opened, as opening a pipe would wait for someone to write to it.
+        if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
             return Err("not a regular file".into());
         }
-        if has_hot_journal(path) {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if has_hot_journal(path)? {
             return Err("an unfinished transaction left a rollback journal next to this file; \
                         open the database with SQLite once so that it can recover"
                 .into());
         }
         let wal = read_wal(path)?;
         // Like SQLite, treat a single byte as nothing: some systems need it for locking.
-        if meta.len() <= 1 && wal.is_none() {
-            return Ok(None);
+        if meta.len() <= 1 {
+            return match wal {
+                None => Ok(None),
+                Some(_) => {
+                    Err("the file is empty, but the write-ahead log next to it is not; SQLite would delete that \
+                                log, so make a copy of it before you open the database"
+                        .into())
+                }
+            };
         }
         let mut header = vec![0u8; 100];
         match wal.as_ref().and_then(|w| w.frames.get(&1).map(|&o| (w, o))) {
@@ -212,10 +241,16 @@ impl Db {
         };
         let field = |at| be32(&header, at).unwrap_or(0);
         let in_header = field(28);
-        let pages = if in_header != 0 && field(24) == field(92) { in_header } else { on_disk };
-        if pages > on_disk {
-            return Err(format!("file is truncated: the header says {pages} pages, but there are only {on_disk}"));
+        let in_header = if in_header != 0 && field(24) == field(92) { in_header } else { on_disk };
+        let pages = in_header.min(on_disk);
+        // Each missing page takes memory here, and the number is easily damaged.
+        let there = (meta.len() / page_size as u64).saturating_add(wal.as_ref().map_or(0, |w| w.frames.len() as u64));
+        if u64::from(pages) > there.saturating_add(1 << 20) {
+            return Err(format!("the write-ahead log says there are {pages} pages, but there are only {there}"));
         }
+        let whole = u32::try_from(meta.len() / page_size as u64).unwrap_or(u32::MAX);
+        let in_wal = |p| wal.as_ref().is_some_and(|w| w.frames.contains_key(&p));
+        let cut_at = (whole..pages).map(|p| p + 1).find(|&p| !in_wal(p));
         let auto_vacuum = field(52) != 0;
         let slots = pages as usize + 1;
         Ok(Some(Db {
@@ -224,6 +259,8 @@ impl Db {
             wal: wal.map(|w| (w.file, w.frames)),
             path: path.to_path_buf(),
             stamp,
+            promised: (in_header > pages).then_some(in_header),
+            cut_at,
             page_size,
             usable,
             pages,
@@ -248,11 +285,6 @@ impl Db {
         self.header[47] >= 4
     }
 
-    /// True if the file ends in the middle of a page.
-    pub fn cut_short(&self) -> bool {
-        self.len < u64::from(self.pages) * self.page_size as u64 && self.wal.is_none()
-    }
-
     pub fn auto_vacuum(&self) -> bool {
         !self.ptrs.is_empty()
     }
@@ -275,12 +307,9 @@ impl Db {
         buf.resize(self.page_size * n as usize, 0);
         let in_wal = self.wal.as_ref().and_then(|(f, m)| m.get(&page).map(|&o| (f, o)));
         let (f, off) = in_wal.unwrap_or((&self.file, u64::from(page - 1) * self.page_size as u64));
-        // A partial last page is taken to continue with zeros; `cut_short` tells about it.
-        let here = if in_wal.is_none() && off < self.len && self.len - off < buf.len() as u64 {
-            (self.len - off) as usize
-        } else {
-            buf.len()
-        };
+        // What is missing at the end is taken to be zeros; `cut_at` tells about it.
+        let left = if in_wal.is_none() { self.len.saturating_sub(off) } else { u64::MAX };
+        let here = usize::try_from(left).map_or(buf.len(), |n| n.min(buf.len()));
         buf[here..].fill(0);
         read_at(f, &mut buf[..here], off).map_err(|e| format!("cannot read page {page}: {e}"))
     }

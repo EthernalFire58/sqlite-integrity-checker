@@ -1,11 +1,25 @@
 //! Thread-safe collection of findings.
 
+use crate::value::raw_byte;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 /// Enough to print a stable, sorted selection without letting a ruined file exhaust memory.
 const KEEP: u64 = 10_000;
+
+/// Names come from the file: they must not end the line or control the terminal.
+fn printable(msg: String) -> String {
+    if !msg.contains(|c: char| c.is_control() || raw_byte(c).is_some()) {
+        return msg;
+    }
+    let show = |c: char| match raw_byte(c) {
+        Some(b) => format!("\\x{b:02x}"),
+        None if c.is_control() => c.escape_default().to_string(),
+        None => c.into(),
+    };
+    msg.chars().map(show).collect()
+}
 
 #[derive(Default)]
 pub struct Report {
@@ -22,14 +36,14 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Report {
     pub fn error(&self, msg: impl FnOnce() -> String) {
         if self.count.fetch_add(1, Relaxed) < KEEP {
-            let msg = msg();
+            let msg = printable(msg());
             lock(&self.errors).push(msg);
         }
     }
 
     /// Something worth knowing that does not affect the verdict.
     pub fn note(&self, msg: String) {
-        lock(&self.notes).insert(msg);
+        lock(&self.notes).insert(printable(msg));
     }
 
     /// Something that SQLite would check but this program could not.

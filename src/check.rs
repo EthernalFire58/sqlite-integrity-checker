@@ -11,7 +11,7 @@ use crate::pager::{Db, PtrKind};
 use crate::query;
 use crate::report::Report;
 use crate::schema::{Constraint, Default as ColDefault, Generated, Index, Key, KeyPart, Table, virtual_table};
-use crate::value::{Coll, Encoding, Val, be32, text_to_number};
+use crate::value::{Coll, Encoding, Val, be32, schema_text, text_to_number};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -234,6 +234,25 @@ impl Plan {
     }
 }
 
+/// Which stored columns of a table have contents that matter for checking it.
+fn needed(t: &Table, plans: &[Plan]) -> Vec<bool> {
+    let computes = !t.checks.is_empty()
+        || t.cols.iter().any(|c| c.expr.is_some())
+        || plans.iter().any(|p| p.computed || p.filter.is_some());
+    // Of texts, some columns allow only those that are no numbers.
+    let texts = |c: &usize| !t.strict && t.cols[*c].affinity.is_numeric();
+    let keys = plans.iter().flat_map(|p| &p.src).filter_map(|s| if let Src::Col(c) = s { Some(*c) } else { None });
+    // Errors name the primary key.
+    let primary = t.primary().into_iter().flat_map(|c| &c.key).filter_map(KeyPart::col);
+    let mut out = vec![computes; t.cols.len()];
+    for c in keys.chain(primary).chain((0..t.cols.len()).filter(texts)) {
+        if let Some(n) = t.cols[c].stored.and_then(|i| out.get_mut(i)) {
+            *n = true;
+        }
+    }
+    out
+}
+
 struct Row<'r> {
     table: &'r Table,
     rowid: Val<'r>,
@@ -333,9 +352,11 @@ struct TableVisit<'a> {
     report: &'a Report,
     enc: Encoding,
     typed: Vec<Typed>,
+    needed: Vec<bool>,
     /// Virtual columns with restrictions on their values.
     virtuals: Vec<usize>,
     unsure_check: AtomicBool,
+    unsure_default: AtomicBool,
     unsure_virtual: AtomicBool,
 }
 
@@ -378,6 +399,10 @@ impl TableVisit<'_> {
 impl Visit for TableVisit<'_> {
     type Acc = Vec<Sums>;
 
+    fn needs(&self, value: usize) -> bool {
+        self.needed.get(value).is_none_or(|n| *n)
+    }
+
     fn start(&self) -> Vec<Sums> {
         vec![Sums::default(); self.plans.len()]
     }
@@ -392,7 +417,12 @@ impl Visit for TableVisit<'_> {
         };
         for t in &self.typed {
             if !rec.get(t.stored).is_some_and(|v| t.fine[kind(v)]) {
-                fail(t.col, row.get(t.col).and_then(|v| self.value_error(t.col, v)));
+                match row.get(t.col) {
+                    Some(v) => fail(t.col, self.value_error(t.col, v)),
+                    // Not NULL, and suitable for the column unless its type is strict.
+                    None if !self.table.strict => {}
+                    None => self.unsure_default.store(true, Relaxed),
+                }
             }
         }
         for &c in &self.virtuals {
@@ -482,6 +512,9 @@ impl Visit for Nothing {
     fn start(&self) {}
     fn row(&self, _: &mut (), _: i64, _: &[Val]) {}
     fn merge(&self, _: &mut (), _: ()) {}
+    fn needs(&self, _: usize) -> bool {
+        false
+    }
 }
 
 /// Finds the differing entries of one index: first narrows down to hash buckets, then collects.
@@ -546,23 +579,36 @@ impl Visit for SchemaVisit<'_> {
         vec![]
     }
     fn row(&self, acc: &mut Vec<Object>, rowid: i64, rec: &[Val]) {
-        let text = |i: usize| match rec.get(i) {
-            Some(Val::Text(t)) => Some(String::from_utf8_lossy(&self.1.decode(t)).into_owned()),
-            _ => None,
+        // Like SQLite, take anything as text, up to a NUL character. `None` for NULL and for what is missing.
+        let text = |i: usize| match rec.get(i)? {
+            Val::Text(t) | Val::Blob(t) => {
+                let t = self.1.decode(t);
+                Some(schema_text(t.split(|c| *c == 0).next().unwrap_or_default()))
+            }
+            Val::Int(n) => Some(n.to_string()),
+            Val::Null | Val::Real(_) => None,
         };
+        let digits = |t: &String| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
         let root = match rec.get(3) {
             Some(Val::Int(i)) => *i,
-            _ => {
+            _ => text(3).filter(digits).and_then(|t| t.parse().ok()).unwrap_or_else(|| {
                 self.0.error(|| format!("sqlite_schema: invalid root page in row {rowid}"));
                 0
-            }
+            }),
         };
-        let sql = match rec.get(4) {
-            None | Some(Val::Null) => Some(None),
-            _ => text(4).map(|s| Some(s).filter(|s| !s.is_empty())),
-        };
-        match (text(0), text(1), text(2), sql) {
-            (Some(kind), Some(name), Some(table), Some(sql)) => {
+        let sql = text(4).filter(|s| !s.is_empty());
+        if matches!(rec.get(4), Some(Val::Real(_))) {
+            self.0.error(|| format!("sqlite_schema: malformed row {rowid}"));
+        }
+        match (text(0), text(1), text(2)) {
+            (Some(mut kind), Some(name), Some(mut table)) => {
+                kind.make_ascii_lowercase();
+                // Without a definition, only the name counts.
+                if sql.is_none()
+                    && let Some((t, _)) = name.strip_prefix("sqlite_autoindex_").and_then(|n| n.rsplit_once('_'))
+                {
+                    (kind, table) = ("index".into(), t.into());
+                }
                 acc.push(Object { rowid, kind, name, table, root, sql })
             }
             _ => self.0.error(|| format!("sqlite_schema: malformed row {rowid}")),
@@ -601,8 +647,12 @@ impl Checker<'_> {
     }
 
     fn run(&self) -> Stats {
-        if self.db.cut_short() {
-            self.report.note("the file ends in the middle of its last page; the rest was taken to be zeros".into());
+        if let Some(n) = self.db.promised {
+            self.report.error(|| format!("the file is too short: {} pages instead of {n}", self.db.pages));
+        } else if let Some(p) = self.db.cut_at {
+            // SQLite does the same, or reports an I/O error, depending on how it reads the page.
+            self.report
+                .unverified(format!("the file ends before the end of page {p}; what is missing was taken to be zeros"));
         }
         let schema = SchemaVisit(self.report, self.db.encoding);
         let objects = self.walk("sqlite_schema", 1, Kind::Rowid, &schema).acc;
@@ -611,9 +661,12 @@ impl Checker<'_> {
         let mut max_root = 1;
         // The kind and position of whatever can be read from or have triggers.
         let mut sources: HashMap<String, (&str, i64)> = HashMap::new();
-        let mut seen: HashSet<(bool, bool, String)> = HashSet::new();
+        // Two names of the schema itself are taken.
+        let mut seen: HashSet<_> = ["sqlite_master", "sqlite_schema"].map(|n| (false, false, n.to_string())).into();
         for o in &objects {
-            max_root = max_root.max(o.root);
+            if matches!(o.kind.as_str(), "table" | "index") {
+                max_root = max_root.max(o.root);
+            }
             let text = o.sql.as_deref().unwrap_or_default();
             let kind = if o.kind == "table" && o.root == 0 { "virtual table" } else { o.kind.as_str() };
             if !seen.insert((kind == "index", kind == "trigger", lower(&o.name))) {
@@ -638,6 +691,8 @@ impl Checker<'_> {
                             o.name
                         ));
                     }
+                    // Variables as in Tcl can stand there, which are not understood here.
+                    None if text.contains(['$', '@', ':', '#']) => self.report.not_understood(&o.name),
                     None => self.report.error(|| format!("{}: invalid schema entry", o.name)),
                 },
                 "table" => groups.entry(lower(&o.name)).or_default().0 = Some(o),
@@ -800,10 +855,17 @@ impl Checker<'_> {
             return 0;
         };
 
+        let scan =
+            |p: &Plan, collect| self.walk(&p.name, p.root, Kind::Index(&p.order), &IndexVisit { plan: p, collect });
         // Conditions that cannot be computed need the entries of the index beforehand.
         let col_ok = |c: usize| table.cols[c].certain;
-        let early = |p: &&mut Plan| p.filter.as_ref().is_some_and(|f| !f.is_certain(&col_ok));
-        plans.iter_mut().filter(early).par_bridge().for_each(|p| p.entries = Some(self.entries(p)));
+        let early = |p: &mut Plan| {
+            p.filter.as_ref().filter(|f| !f.is_certain(&col_ok))?;
+            let mut t = scan(p, true);
+            p.entries = Some(std::mem::take(&mut t.acc.1).into_iter().collect());
+            Some(t)
+        };
+        let early: Vec<_> = plans.par_iter_mut().map(early).collect();
 
         let typed = (0..table.cols.len()).filter_map(|c| Typed::new(&table, c)).collect();
         let virtuals = (0..table.cols.len())
@@ -818,8 +880,10 @@ impl Checker<'_> {
             report: self.report,
             enc,
             typed,
+            needed: needed(&table, &plans),
             virtuals,
             unsure_check: AtomicBool::new(false),
+            unsure_default: AtomicBool::new(false),
             unsure_virtual: AtomicBool::new(false),
         };
         let pk_order = table.primary().filter(|_| table.without_rowid).map(table_order);
@@ -827,14 +891,15 @@ impl Checker<'_> {
         let (t, ix) = rayon::join(
             || self.walk(&table.name, root, table_kind, &visit),
             || {
-                let scan = |p: &Plan| {
-                    self.walk(&p.name, p.root, Kind::Index(&p.order), &IndexVisit { plan: p, collect: false })
-                };
-                plans.par_iter().map(scan).collect::<Vec<_>>()
+                let rest = |(p, t): (_, Option<_>)| t.unwrap_or_else(|| scan(p, false));
+                plans.par_iter().zip(early).map(rest).collect::<Vec<_>>()
             },
         );
         if visit.unsure_check.load(Relaxed) {
             self.report.unverified(format!("{}: some CHECK constraints were not verified", table.name));
+        }
+        if visit.unsure_default.load(Relaxed) {
+            self.report.unverified(format!("{}: some default values were not verified", table.name));
         }
         if visit.unsure_virtual.load(Relaxed) {
             self.report.unverified(format!("{}: some values of virtual columns were not verified", table.name));

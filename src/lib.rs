@@ -21,6 +21,9 @@ use std::sync::OnceLock;
 /// Room for expressions as high as SQLite allows, and more for builds without optimization.
 const STACK: usize = if cfg!(debug_assertions) { 32 << 20 } else { 8 << 20 };
 
+/// More take longer to start than they could ever save.
+pub const MAX_THREADS: usize = 1000;
+
 static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
 /// Starts the threads, some for each core if `threads` is 0. Without this, the first check does it.
@@ -28,6 +31,7 @@ pub fn start(threads: usize) -> Result<(), String> {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     // More threads than cores, as many of them wait for the disk.
     let threads = if threads == 0 { cores.max((4 * cores).min(64)) } else { threads };
+    let threads = threads.min(MAX_THREADS);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(STACK).build();
     // If they have been started already, those stay.
     let _ = POOL.set(pool.map_err(|e| format!("cannot start threads: {e}"))?);

@@ -311,7 +311,9 @@ fn one_select(c: &mut Cur, depth: u32) -> Option<Arm> {
     let _ = c.kw("distinct") || c.kw("all");
     loop {
         if !c.sym("*") {
+            let special = ["raise", "cast", "current_date", "current_time", "current_timestamp"];
             if c.peek()?.name().is_some()
+                && !special.iter().any(|w| c.at(w))
                 && c.peek2().is_some_and(|t| t.is_sym("."))
                 && c.t.get(c.i + 2).is_some_and(|t| t.is_sym("*"))
             {
@@ -375,9 +377,10 @@ fn one_select(c: &mut Cur, depth: u32) -> Option<Arm> {
     Some(Arm { ordered: ordered || limited, rows: None })
 }
 
-/// Whether OVER and WINDOW are keywords before this. FILTER is a name in most places, but not here.
+/// Whether OVER and WINDOW are keywords before this. FILTER and INDEXED are names in most places, but
+/// not here.
 fn names_window(t: &Tok) -> bool {
-    t.name().is_some() && !t.is_kw("filter")
+    t.name().is_some() && !t.is_kw("filter") && !t.is_kw("indexed")
 }
 
 /// WINDOW is a keyword only where it can start the clause of that name.

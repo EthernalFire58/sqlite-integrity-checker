@@ -205,6 +205,11 @@ fn conflicts() {
         5,
         table,
     );
+    let words = "a|1|MATCH|REGEXP|GLOB|LIKE|ESCAPE|NOT|match(a, 1)|match(";
+    phrases("CREATE TABLE t(a CHECK (...))", words, 4, table);
+    phrases("CREATE INDEX i ON u(a) WHERE ...", words, 4, index);
+    phrases("CREATE INDEX i ON u(...)", words, 4, index);
+    phrases("CREATE TABLE t(a, b AS (...))", words, 4, table);
     phrases("CREATE TABLE t(a DEFAULT (...))", "1|'q'|\"b\"|b|true|+|-|(|)|abs|NULL|x'01'|current_date|,", 4, table);
 }
 
@@ -226,6 +231,95 @@ fn characters() {
     {
         fill(template, "0 1 _ . e x + - ' a /".split(' ').collect(), "", 3, table);
     }
+}
+
+/// Every word that means something to SQLite, wherever a name or something else may stand.
+#[test]
+fn every_keyword() {
+    const WORDS: &str = "ABORT ACTION ADD AFTER ALL ALTER ALWAYS ANALYZE AND AS ASC ATTACH AUTOINCREMENT BEFORE \
+         BEGIN BETWEEN BY CASCADE CASE CAST CHECK COLLATE COLUMN COMMIT CONFLICT CONSTRAINT CREATE \
+         CROSS CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP DATABASE DEFAULT DEFERRABLE \
+         DEFERRED DELETE DESC DETACH DISTINCT DO DROP EACH ELSE END ESCAPE EXCEPT EXCLUDE EXCLUSIVE \
+         EXISTS EXPLAIN FAIL FILTER FIRST FOLLOWING FOR FOREIGN FROM FULL GENERATED GLOB GROUP \
+         GROUPS HAVING IF IGNORE IMMEDIATE IN INDEX INDEXED INITIALLY INNER INSERT INSTEAD \
+         INTERSECT INTO IS ISNULL JOIN KEY LAST LEFT LIKE LIMIT MATCH MATERIALIZED NATURAL NO NOT \
+         NOTHING NOTNULL NULL NULLS OF OFFSET ON OR ORDER OTHERS OUTER OVER PARTITION PLAN PRAGMA \
+         PRECEDING PRIMARY QUERY RAISE RANGE RECURSIVE REFERENCES REGEXP REINDEX RELEASE RENAME \
+         REPLACE RESTRICT RETURNING RIGHT ROLLBACK ROW ROWS SAVEPOINT SELECT SET TABLE TEMP \
+         TEMPORARY THEN TIES TO TRANSACTION TRIGGER UNBOUNDED UNION UNIQUE UPDATE USING VACUUM \
+         VALUES VIEW VIRTUAL WHEN WHERE WINDOW WITH WITHOUT";
+    let words: Vec<&str> = WORDS.split_whitespace().collect();
+    assert_eq!(words.len(), 147);
+    type Ours = fn(&str) -> bool;
+    let places: [(&str, Ours); 59] = [
+        ("CREATE TABLE ...(a)", table),
+        ("CREATE TABLE t(... INT)", table),
+        ("CREATE TABLE t(a ...)", table),
+        ("CREATE TABLE t(a INT ...)", table),
+        ("CREATE TABLE t(a ...(1))", table),
+        ("CREATE TABLE t(a, ... (a))", table),
+        ("CREATE TABLE t(a) ...", table),
+        ("CREATE TABLE t(a COLLATE ...)", table),
+        ("CREATE TABLE t(a DEFAULT ...)", table),
+        ("CREATE TABLE t(a DEFAULT (...))", table),
+        ("CREATE TABLE t(a DEFAULT 1 ...)", table),
+        ("CREATE TABLE t(a CONSTRAINT ... UNIQUE)", table),
+        ("CREATE TABLE t(a REFERENCES ...)", table),
+        ("CREATE TABLE t(a REFERENCES u MATCH ...)", table),
+        ("CREATE TABLE t(a UNIQUE ON CONFLICT ...)", table),
+        ("CREATE TABLE t(a CHECK (...))", table),
+        ("CREATE TABLE t(a CHECK (a ...))", table),
+        ("CREATE TABLE t(a CHECK (a ... 1))", table),
+        ("CREATE TABLE t(a CHECK (... a))", table),
+        ("CREATE TABLE t(a CHECK (...(a)))", table),
+        ("CREATE TABLE t(a CHECK (CAST(a AS ...)))", table),
+        ("CREATE INDEX ... ON u(a)", index),
+        ("CREATE INDEX i ON u(...)", index),
+        ("CREATE INDEX i ON u(a ...)", index),
+        ("CREATE INDEX i ON u(a) ...", index),
+        ("CREATE VIEW ... AS SELECT 1", view),
+        ("CREATE VIEW w(...) AS SELECT 1", view),
+        ("CREATE VIEW w AS ... SELECT 1", view),
+        ("CREATE VIEW w AS SELECT ...", view),
+        ("CREATE VIEW w AS SELECT ... .*", view),
+        ("CREATE VIEW w AS SELECT ... FROM u", view),
+        ("CREATE VIEW w AS SELECT ... .* FROM u", view),
+        ("CREATE VIEW w AS SELECT ... .a FROM u", view),
+        ("CREATE VIEW w AS SELECT ... * FROM u", view),
+        ("CREATE VIEW w AS SELECT a ... FROM u", view),
+        ("CREATE VIEW w AS SELECT a AS ... FROM u", view),
+        ("CREATE VIEW w AS SELECT * FROM ...", view),
+        ("CREATE VIEW w AS SELECT * FROM u ...", view),
+        ("CREATE VIEW w AS SELECT * FROM u AS ...", view),
+        ("CREATE VIEW w AS SELECT * FROM u ... v", view),
+        ("CREATE VIEW w AS SELECT * FROM u, ...(1)", view),
+        ("CREATE VIEW w AS SELECT * FROM u JOIN v USING (...)", view),
+        ("CREATE VIEW w AS SELECT * FROM u ORDER BY a ...", view),
+        ("CREATE VIEW w AS SELECT * FROM u ORDER BY a NULLS ...", view),
+        ("CREATE VIEW w AS SELECT 1 ... SELECT 2", view),
+        ("CREATE VIEW w AS WITH ... AS (SELECT 1) SELECT 1", view),
+        ("CREATE VIEW w AS WITH x AS ... (SELECT 1) SELECT 1", view),
+        ("CREATE VIEW w AS SELECT sum(1) ... FROM u", view),
+        ("CREATE VIEW w AS SELECT sum(1) OVER ... FROM u", view),
+        ("CREATE VIEW w AS SELECT sum(1) OVER (...) FROM u", view),
+        ("CREATE VIEW w AS SELECT sum(1) OVER (ORDER BY a ... CURRENT ROW) FROM u", view),
+        ("CREATE VIEW w AS SELECT 1 WINDOW ... AS ()", view),
+        ("CREATE TRIGGER ... AFTER INSERT ON u BEGIN SELECT 1; END", trigger),
+        ("CREATE TRIGGER g ... INSERT ON u BEGIN SELECT 1; END", trigger),
+        ("CREATE TRIGGER g AFTER UPDATE OF ... ON u BEGIN SELECT 1; END", trigger),
+        ("CREATE TRIGGER g AFTER INSERT ON u ... BEGIN SELECT 1; END", trigger),
+        ("CREATE TRIGGER g AFTER INSERT ON u BEGIN INSERT OR ... INTO u VALUES (1, 2, 3); END", trigger),
+        ("CREATE TRIGGER g AFTER INSERT ON u BEGIN UPDATE u ... SET a = 1; END", trigger),
+        ("CREATE TRIGGER g AFTER INSERT ON u BEGIN SELECT RAISE(..., 'x'); END", trigger),
+    ];
+    let wrong: Vec<String> = places
+        .par_iter()
+        .filter_map(|(place, ours)| {
+            let one = std::panic::catch_unwind(|| fill(place, words.clone(), "", 1, ours));
+            one.is_err().then(|| place.to_string())
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
@@ -454,7 +548,7 @@ fn meaning_of_keys() {
 fn meaning_of_columns() {
     use crate::expr::Affinity;
     use crate::schema::Generated;
-    let words = "INTEGER|INT|TEXT|'q'|\"REAL\"|[BLOB]|GENERATED|ALWAYS|\"ALWAYS\"|AS (1)|NOT NULL|PRIMARY KEY|DESC|UNIQUE|DEFAULT 1|\
+    let words = "INTEGER|INT|TEXT|'q'|\"REAL\"|[BLOB]|GENERATED|ALWAYS|\"ALWAYS\"|\"\"|''|AS (1)|NOT NULL|PRIMARY KEY|DESC|UNIQUE|DEFAULT 1|\
                  /**/|COLLATE rtrim|STORED|(1)|ANY|CHAR";
     let words: Vec<&str> = words.split('|').map(str::trim).collect();
     let templates =
@@ -543,13 +637,12 @@ fn meaning_of_columns() {
 /// what SQLite reads.
 #[test]
 fn defaults() {
-    use crate::expr::Affinity;
     use crate::schema::Default as Value;
     use crate::value::Val;
     use rusqlite::types::ValueRef;
-    let words = "-|+|~|5|0|1.5|5.0|1_0|0x10|0x8000000000000000|0x12345678901234567|9223372036854775808|99999999999999999999|\
+    let words = "-|+|~|5|0|1.5|5.0|1_0|0x10|0x8000000000000000|0x12345678901234567|9223372036854775808|99999999999999999999|9007199254740993|\
                  '12'|' 3.0'|'x'|'0x5'|'0'|'-0'|'-0.0'|0.0|x'3132'|NULL|TRUE|\"true\"|b|CURRENT_TIME|(|)|CAST(|AS TEXT)|AS INT)|AS REAL)|AS BLOB)|\
-                 IS NULL|IS NOT NULL|IN ()|NOT IN ()|AND|OR|COLLATE nocase|f(1)|NOT";
+                 IS NULL|IS NOT NULL|IN ()|NOT IN ()|AND|OR|COLLATE nocase|f(1)|f(1) OVER ()|NOT";
     let mut words: Vec<&str> = words.split('|').map(str::trim).filter(|w| !w.is_empty()).collect();
     words.push("||");
     let depth = std::env::var("GRAMMAR_DEPTH").map_or(limited(3), |d| d.parse().unwrap());
@@ -620,7 +713,6 @@ fn defaults() {
                     }
                     Value::Value(v) => match v {
                         Val::Null => "NULL".to_string(),
-                        Val::Int(i) if col.affinity == Affinity::Real => format!("real {:?}", *i as f64),
                         Val::Int(i) => format!("{i}"),
                         Val::Real(r) => format!("real {r:?}"),
                         Val::Text(t) => format!("text {:?}", String::from_utf8_lossy(&enc.decode(t))),

@@ -11,7 +11,69 @@ pub enum Encoding {
     Utf16be,
 }
 
+/// Stands for bytes that are not part of valid UTF-8, together with the 127 characters after it. They are
+/// for private use, and if they do occur in a definition, each of their bytes gets one of them, too.
+const RAW: u32 = 0x10_ff80;
+
+/// Text of the schema. Programs that do not care for UTF-8 write names such as "T\xe4" and "T\xf6",
+/// which SQLite can tell apart, so nothing may get lost here.
+pub fn schema_text(b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len());
+    let raw =
+        |b: &[u8], out: &mut String| out.extend(b.iter().filter_map(|&b| char::from_u32(RAW - 0x80 + u32::from(b))));
+    for part in b.utf8_chunks() {
+        for c in part.valid().chars() {
+            if u32::from(c) < RAW { out.push(c) } else { raw(c.encode_utf8(&mut [0; 4]).as_bytes(), &mut out) }
+        }
+        raw(part.invalid(), &mut out);
+    }
+    out
+}
+
+/// The byte that a character of [`schema_text`] stands for.
+pub fn raw_byte(c: char) -> Option<u8> {
+    u32::from(c).checked_sub(RAW - 0x80).and_then(|b| u8::try_from(b).ok()).filter(|b| *b >= 0x80)
+}
+
 impl Encoding {
+    /// The value of a string in the schema.
+    pub fn encode_schema(self, s: &str) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(s.len());
+        for c in s.chars() {
+            match raw_byte(c) {
+                Some(b) => raw.push(b),
+                None => raw.extend(c.encode_utf8(&mut [0; 4]).bytes()),
+            }
+        }
+        if self == Encoding::Utf8 {
+            return raw;
+        }
+        // The way SQLite reads UTF-8.
+        let mut out = String::new();
+        let mut it = raw.into_iter().peekable();
+        while let Some(b) = it.next() {
+            let mut c = u32::from(b);
+            if b >= 0xc0 {
+                c = match b {
+                    0xc0..0xe0 => c & 0x1f,
+                    0xe0..0xf0 => c & 0x0f,
+                    0xf0..0xf8 => c & 0x07,
+                    0xf8..0xfc => c & 0x03,
+                    0xfc..0xfe => c & 0x01,
+                    _ => 0,
+                };
+                while let Some(b) = it.next_if(|b| b & 0xc0 == 0x80) {
+                    c = c.wrapping_shl(6).wrapping_add(u32::from(b & 0x3f));
+                }
+                if c < 0x80 || c & !1 == 0xfffe {
+                    c = 0xfffd;
+                }
+            }
+            out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
+        }
+        self.encode(&out)
+    }
+
     /// The text in UTF-8, as SQLite converts it. Half a surrogate pair takes whatever follows as the
     /// other half, and stays invalid at the end of the text.
     pub fn decode<'a>(self, b: &'a [u8]) -> Cow<'a, [u8]> {
@@ -239,6 +301,21 @@ pub fn varint(b: &[u8], at: &mut usize) -> Option<u64> {
     }
 }
 
+/// The length of a payload: SQLite takes seven bits of each of up to nine bytes, and keeps 32 bits.
+#[inline]
+pub fn payload_length(b: &[u8], at: &mut usize) -> Option<u32> {
+    let mut r = 0u32;
+    for _ in 0..9 {
+        let c = *b.get(*at)?;
+        *at += 1;
+        r = r << 7 | u32::from(c & 0x7f);
+        if c < 0x80 {
+            break;
+        }
+    }
+    Some(r)
+}
+
 fn long_varint(b: &[u8], at: &mut usize) -> Option<u64> {
     let mut r = 0u64;
     for i in 0..9 {
@@ -255,18 +332,62 @@ fn long_varint(b: &[u8], at: &mut usize) -> Option<u64> {
     Some(r)
 }
 
-/// Splits a record into its values. The outer lifetime is that of the page buffer.
+/// More than SQLite reads: 3 bytes for each of 32,768 columns, and for the length itself.
+const MAX_HEADER: usize = 98_307;
+/// Values below this size are never left out.
+const BIG: usize = 1000;
+
+/// The places of big values in a record that nobody needs, from its header at the start of `p`.
+/// `None` if more of the header must be read first. Empty if anything is wrong with it.
+pub fn unneeded(p: &[u8], len: usize, needs: impl Fn(usize) -> bool) -> Option<Vec<(usize, usize)>> {
+    let mut at = 0;
+    let hdr = usize::try_from(varint(p, &mut at)?).ok().filter(|&h| h <= MAX_HEADER && h <= len);
+    let Some(hdr) = hdr else { return Some(vec![]) };
+    let head = p.get(..hdr)?;
+    let (mut out, mut pos, mut col) = (vec![], hdr, 0);
+    while at < hdr {
+        let Some(t) = varint(head, &mut at) else { return Some(vec![]) };
+        let size = match t {
+            0 | 8 | 9 => 0,
+            1..=4 => t as usize,
+            5 => 6,
+            6 | 7 => 8,
+            _ => usize::try_from(t / 2).unwrap_or(len).saturating_sub(6),
+        };
+        let end = pos.saturating_add(size);
+        if end > len {
+            return Some(vec![]);
+        }
+        if size >= BIG && !needs(col) {
+            out.push((pos, end));
+        }
+        (pos, col) = (end, col + 1);
+    }
+    if pos != len {
+        out.clear();
+    }
+    Some(out)
+}
+
+/// Splits a record into its values. The outer lifetime is that of the page buffer. Values at the places
+/// in `left_out` are missing in `p` and become empty.
 /// SQLite cannot find entries of an index if a number in their header is longer than necessary.
 #[allow(clippy::ptr_arg)] // Borrowed payloads must keep their own lifetime.
-pub fn decode_record<'a>(p: &Cow<'a, [u8]>, index: bool, out: &mut Vec<Val<'a>>) -> Result<(), &'static str> {
+pub fn decode_record<'a>(
+    p: &Cow<'a, [u8]>,
+    left_out: &[(usize, usize)],
+    index: bool,
+    out: &mut Vec<Val<'a>>,
+) -> Result<(), &'static str> {
     match p {
-        Cow::Borrowed(b) => decode(b, index, out, Cow::Borrowed),
-        Cow::Owned(b) => decode(b, index, out, |b| Cow::Owned(b.to_vec())),
+        Cow::Borrowed(b) => decode(b, left_out, index, out, Cow::Borrowed),
+        Cow::Owned(b) => decode(b, left_out, index, out, |b| Cow::Owned(b.to_vec())),
     }
 }
 
 fn decode<'p, 'a>(
     p: &'p [u8],
+    mut left_out: &[(usize, usize)],
     index: bool,
     out: &mut Vec<Val<'a>>,
     bytes: impl Fn(&'p [u8]) -> Cow<'a, [u8]>,
@@ -276,7 +397,9 @@ fn decode<'p, 'a>(
     out.clear();
     let mut at = 0;
     let hdr = usize::try_from(varint(p, &mut at).ok_or(HDR)?).map_err(|_| HDR)?;
-    let (head, mut body) = p.split_at_checked(hdr).filter(|_| hdr > at).ok_or(HDR)?;
+    let (head, mut body) = p.split_at_checked(hdr).filter(|_| hdr > at && hdr <= MAX_HEADER).ok_or(HDR)?;
+    // Where the values before this one end in the whole record.
+    let mut pos = p.len() - body.len();
     let too_long = |at: usize| index && head.get(at) == Some(&0x80);
     if too_long(0) {
         return Err(HDR);
@@ -288,8 +411,17 @@ fn decode<'p, 'a>(
         let t = varint(head, &mut at).ok_or(HDR)?;
         if t >= 12 {
             let len = usize::try_from((t - 12) / 2).map_err(|_| HDR)?;
-            let (b, rest) = body.split_at_checked(len).ok_or(SHORT)?;
+            let stored = match left_out.split_first() {
+                Some((&(start, end), rest)) if start == pos => {
+                    left_out = rest;
+                    pos = end;
+                    0
+                }
+                _ => len,
+            };
+            let (b, rest) = body.split_at_checked(stored).ok_or(SHORT)?;
             body = rest;
+            pos += stored;
             out.push(if t & 1 == 1 { Val::Text(bytes(b)) } else { Val::Blob(bytes(b)) });
             continue;
         }
@@ -302,6 +434,7 @@ fn decode<'p, 'a>(
         };
         let (b, rest) = body.split_at_checked(len).ok_or(SHORT)?;
         body = rest;
+        pos += len;
         out.push(match t {
             0 => Val::Null,
             // 8 is the number 0, which is what no bytes amount to below.
@@ -363,6 +496,45 @@ mod tests {
         assert_eq!(varint(&[0x81], &mut at), None);
     }
 
+    /// Leaving out big values changes nothing else, however the record is cut into pieces.
+    #[test]
+    fn left_out() {
+        for sizes in 0..5usize.pow(4) {
+            let size = |i: u32| [0, 999, 1000, 1001, 5000][sizes / 5usize.pow(i) % 5];
+            let (mut head, mut body) = (vec![], vec![]);
+            for i in 0..4 {
+                let t = 2 * size(i) + 12 + (i as usize & 1);
+                head.extend([0x81 + (t >> 14) as u8 - 1, 0x80 | (t >> 7 & 127) as u8, (t & 127) as u8, 1]);
+                body.extend((0..size(i)).map(|n| (n % 251) as u8));
+                body.push(i as u8);
+            }
+            head.insert(0, 17);
+            let whole = [head, body].concat();
+            let needs = |i: usize| i % 2 == 1 || sizes >> (i / 2) & 1 == 1;
+            assert_eq!(unneeded(&whole[..16], whole.len(), needs), None);
+            for n in [17, 18, 1500, whole.len()].map(|n| n.min(whole.len())) {
+                let places = unneeded(&whole[..n], whole.len(), needs).unwrap();
+                assert_eq!(places.len(), (0..4).filter(|&i| size(i) >= BIG && !needs(2 * i as usize)).count());
+                let mut kept = whole.clone();
+                places.iter().rev().for_each(|&(a, b)| drop(kept.drain(a..b)));
+                let (mut all, mut some) = (vec![], vec![]);
+                decode_record(&Cow::Borrowed(&whole), &[], false, &mut all).unwrap();
+                decode_record(&Cow::Owned(kept), &places, false, &mut some).unwrap();
+                let show = |v: &Val| format!("{v:?}");
+                for (i, (a, b)) in all.iter().zip(&some).enumerate() {
+                    if i % 2 == 1 || needs(i) || size(i as u32 / 2) < BIG {
+                        assert_eq!(show(a), show(b));
+                    } else {
+                        assert!(["Text([])", "Blob([])"].contains(&show(b).as_str()) && show(a)[..4] == show(b)[..4]);
+                    }
+                }
+                assert_eq!(all.len(), some.len());
+            }
+            // Anything wrong: nothing is left out.
+            assert_eq!(unneeded(&whole, whole.len() + 1, needs), Some(vec![]));
+        }
+    }
+
     #[test]
     fn mixed_number_order() {
         let c = |a, b| compare(&a, &b, &Coll::Binary, Encoding::Utf8).unwrap();
@@ -372,7 +544,6 @@ mod tests {
         assert_eq!(c(Val::Real(2.0), Val::Int(2)), Ordering::Equal);
     }
 
-    /// All short texts from the characters that numbers have, and some very long ones.
     /// All texts of up to four units, many of them invalid.
     #[test]
     fn utf16_equals_sqlite() {

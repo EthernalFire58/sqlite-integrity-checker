@@ -235,6 +235,7 @@ struct Builder {
     generated: Vec<(usize, Ast)>,
     rowid_alias: Option<usize>,
     alias_desc: bool,
+    alias_conflict: Option<usize>,
     pk_cols: Option<Vec<usize>>,
     autoincrement: bool,
 }
@@ -248,6 +249,7 @@ impl Builder {
             generated: vec![],
             rowid_alias: None,
             alias_desc: false,
+            alias_conflict: None,
             pk_cols: None,
             autoincrement: false,
         }
@@ -268,6 +270,7 @@ impl Builder {
         {
             self.rowid_alias = Some(col);
             self.alias_desc = desc;
+            self.alias_conflict = conflict;
             self.autoincrement = auto;
             return Some(());
         }
@@ -281,12 +284,14 @@ impl Builder {
         if index >= MAX_COLUMNS || self.col(&name).is_some() {
             return None;
         }
-        let (ty, dropped) = column_type(c)?;
-        if strict && dropped {
+        let ty = column_type(c)?;
+        if strict && ty.dropped {
             return None;
         }
+        let (some, ty) = (ty.some, ty.name);
         let affinity = match ty.to_ascii_uppercase().as_str() {
-            "" => Affinity::Blob,
+            // But '' is a type like any unknown one.
+            "" if !some => Affinity::Blob,
             "ANY" if strict => Affinity::Blob,
             _ => Affinity::of_type(&ty),
         };
@@ -430,7 +435,31 @@ fn default(c: &mut Cur, aff: Affinity, enc: Encoding) -> Option<Default> {
         Ast::signed_term(c)?
     };
     // SQLite only computes simple ones. ALTER TABLE does not add columns with any other.
-    Some(e.default_value(aff, enc).map_or(Default::Unknown, |v| Default::Value(v.unwrap_or(Val::Null))))
+    Some(match e.default_value(aff, enc) {
+        Err(_) => Default::Unknown,
+        Ok(Some(Val::Int(i))) if aff == Affinity::Real => Default::Value(Val::Real(i as f64)),
+        Ok(v) => Default::Value(v.unwrap_or(Val::Null)),
+    })
+}
+
+/// Limits for columns that are computed from others that are computed, and so on.
+const MAX_HEIGHT: usize = 1000;
+const MAX_NODES: usize = 10_000;
+
+#[derive(Clone, Copy)]
+struct Cost {
+    certain: bool,
+    /// Of the expression, with those of other columns in it.
+    height: usize,
+    nodes: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Known {
+    No,
+    /// Being computed.
+    Soon,
+    Yes(Cost),
 }
 
 impl Table {
@@ -518,7 +547,7 @@ impl Table {
             }
             if let Some(col) = table.rowid_alias.take() {
                 let key = vec![RawPart { col, coll: None, desc: b.alias_desc }];
-                raw.push(RawConstraint { key, primary: true, conflict: None });
+                raw.push(RawConstraint { key, primary: true, conflict: b.alias_conflict });
             }
         }
         for r in raw {
@@ -574,27 +603,37 @@ impl Table {
                 table.cols[*i].expr = Some(e);
             }
         }
+        let mut known = vec![Known::No; table.cols.len()];
         for i in 0..table.cols.len() {
-            table.cols[i].certain = table.depends(i, &mut vec![])?;
+            table.cols[i].certain = table.depends(i, &mut known)?.certain;
         }
         Some(table)
     }
 
-    /// Whether the value of a column can be computed. `None` if it depends on itself.
-    fn depends(&self, col: usize, path: &mut Vec<usize>) -> Option<bool> {
-        if path.contains(&col) {
-            return None;
+    /// What it takes to compute a column. `None` if it depends on itself, or on too many others.
+    fn depends(&self, col: usize, known: &mut [Known]) -> Option<Cost> {
+        let Some(e) = &self.cols[col].expr else { return Some(Cost { certain: true, height: 0, nodes: 0 }) };
+        match known[col] {
+            Known::Yes(c) => return Some(c),
+            Known::Soon => return None,
+            Known::No => known[col] = Known::Soon,
         }
-        let Some(e) = &self.cols[col].expr else { return Some(true) };
-        path.push(col);
         let mut uses = vec![];
         e.columns(&mut uses);
-        let mut ok = e.is_certain(&|_| true);
+        let (own, nodes) = e.extent();
+        let mut c = Cost { certain: e.is_certain(&|_| true), height: own, nodes };
         for u in uses {
-            ok &= self.depends(u, path)?;
+            let other = self.depends(u, known)?;
+            c.certain &= other.certain;
+            c.height = c.height.max(own + other.height);
+            c.nodes += other.nodes;
+            // SQLite gives up, too, but not always at the same point.
+            if c.height > MAX_HEIGHT || c.nodes > MAX_NODES {
+                return None;
+            }
         }
-        path.pop();
-        Some(ok)
+        known[col] = Known::Yes(c);
+        Some(c)
     }
 
     fn key_part(&self, p: RawPart, desc_ok: bool) -> KeyPart {

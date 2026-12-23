@@ -61,15 +61,15 @@ fn verdicts() {
     assert_eq!(run(&["-a", p]).0, 0);
     assert_eq!(run(&["--accept-notes", b]).0, 1);
 
-    // A note that leaves no doubt: the last page, cut short, is unused.
+    // What is missing could be anything.
     let cut =
         database("cut", &format!("{TABLE} CREATE TABLE u(x); INSERT INTO u VALUES (zeroblob(9999)); DROP TABLE u;"));
     let len = std::fs::metadata(&cut.0).unwrap().len();
     std::fs::File::options().write(true).open(&cut.0).unwrap().set_len(len - 100).unwrap();
     let c = cut.0.to_str().unwrap();
     let (code, out, _) = run(&[c]);
-    assert!(code == 0 && out.contains(": note: the file ends in the middle of its last page"), "{out}");
-    assert_eq!(run(&["-q", c]), (0, String::new(), String::new()));
+    assert!(code == 2 && out.contains(": note: the file ends before the end of page "), "{out}");
+    assert_eq!(run(&["-a", "-q", c]).0, 0);
 
     // The worst of several files counts, in any order.
     assert_eq!([run(&[g, b, g]).0, run(&[b, p]).0, run(&[p, b]).0], [1, 2, 2]);
@@ -145,4 +145,73 @@ fn depth() {
         }
     }
     assert!(seen.iter().all(|&n| n > 1), "{seen:?}");
+}
+
+/// Whoever reads the output may stop at any time.
+#[cfg(unix)]
+#[test]
+fn closed_output() {
+    use std::process::Stdio;
+    let bad = missing_rows("closed");
+    let good = database("closed-good", TABLE);
+    let [b, g] = [&bad, &good].map(|t| t.0.to_str().unwrap());
+    for (files, status) in [([b, g], 1), ([g, g], 0)] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sqlite-parcheck"))
+            .args(files)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let o = child.wait_with_output().unwrap();
+        assert_eq!((o.status.code(), o.stderr.len()), (Some(status), 0), "{o:?}");
+    }
+    if let Ok(full) = std::fs::File::options().write(true).open("/dev/full") {
+        let o = Command::new(env!("CARGO_BIN_EXE_sqlite-parcheck")).arg(g).stdout(full).output().unwrap();
+        assert!(o.status.code() == Some(2) && String::from_utf8_lossy(&o.stderr).contains("cannot write"), "{o:?}");
+    }
+}
+
+/// Names from the file cannot pretend to be output of this program.
+#[test]
+fn names_with_control_characters() {
+    let t = database(
+        "names",
+        "CREATE TABLE \"x\n/data/other.db: ok \x1b[31m\"(a CHECK (a > 1)); PRAGMA ignore_check_constraints = 1;
+         INSERT INTO \"x\n/data/other.db: ok \x1b[31m\" VALUES (0)",
+    );
+    let (code, out, _) = run(&[t.0.to_str().unwrap()]);
+    assert_eq!((code, out.lines().count()), (1, 2), "{out}");
+    assert!(out.contains("x\\n/data/other.db: ok \\u{1b}[31m") && !out.contains('\x1b'), "{out}");
+}
+
+/// No more than 10,000 errors are kept.
+#[test]
+fn many_errors() {
+    let t = database(
+        "many",
+        "PRAGMA ignore_check_constraints = 1; CREATE TABLE t(a CHECK (a > 0));
+         WITH RECURSIVE n(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM n WHERE x < 12345) INSERT INTO t SELECT -x FROM n;",
+    );
+    for (limit, shown) in [("0", 0), ("1", 1), ("9999", 9999), ("10000", 10_000), ("20000", 10_000)] {
+        let (code, out, _) = run(&["-m", limit, t.0.to_str().unwrap()]);
+        let more = format!("... and {} more errors", 12_345 - shown);
+        assert!(
+            code == 1 && out.contains(&more) && out.lines().count() == shown + 2,
+            "{limit}: {}",
+            out.lines().count()
+        );
+    }
+}
+
+/// Any number of threads gives the same verdict.
+#[test]
+fn threads() {
+    let (bad, good) = (missing_rows("threads"), database("threads-good", TABLE));
+    let [b, g] = [&bad, &good].map(|t| t.0.to_str().unwrap());
+    let one = run(&["-j1", b]);
+    for n in ["0", "2", "7", "64", "1000", "99999999"] {
+        assert_eq!(run(&["-j", n, b]), one);
+        assert_eq!(run(&["-q", "-j", n, g]), (0, String::new(), String::new()));
+    }
 }

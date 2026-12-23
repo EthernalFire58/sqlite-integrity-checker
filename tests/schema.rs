@@ -386,3 +386,156 @@ fn damaged_characters() {
     println!("{} variants, {sound} of them sound", variants.len());
     assert!(sound > 500 && sound < variants.len() * 3 / 4);
 }
+
+/// Old programs write names and strings in the character set of their country. Two such names are
+/// different for SQLite, and so are two strings. J, Z, Y and p stand for such characters here.
+#[test]
+fn other_character_sets() {
+    let definitions = [
+        "CREATE TABLE TJ(a); CREATE TABLE TZ(a); INSERT INTO TJ VALUES (1)",
+        "CREATE TABLE TJ(a, J DEFAULT 'Z', Z UNIQUE, Y, UNIQUE (J, Y)); CREATE INDEX p ON TJ(J); INSERT INTO TJ(a) VALUES (1)",
+        "CREATE TABLE t(a, bJ, bZ); CREATE INDEX xJ ON t(bJ); CREATE INDEX xZ ON t(bZ); \
+         INSERT INTO t VALUES (1, 2, 3), (4, 5, 6)",
+        "CREATE TABLE t(a); CREATE VIEW vJ AS SELECT 1; CREATE VIEW vZ AS SELECT 1; \
+         CREATE TRIGGER gJ AFTER INSERT ON t BEGIN SELECT 1; END; CREATE TRIGGER gZ AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TABLE t(s CHECK (s IN ('mJnnlich', 'weiblich'))); INSERT INTO t VALUES ('mJnnlich'), ('weiblich')",
+        "CREATE TABLE t(s); INSERT INTO t VALUES ('J'), ('Z'), ('x'); CREATE INDEX i ON t(s) WHERE s = 'J'",
+        "CREATE TABLE t(s); INSERT INTO t VALUES ('J'), ('Z'), ('x'); CREATE INDEX i ON t(s, s || 'J', s < 'Z')",
+        "CREATE TABLE t(s); INSERT INTO t VALUES (1), (2); ALTER TABLE t ADD COLUMN b DEFAULT 'kJsep'; CREATE INDEX i ON t(b)",
+        "CREATE TABLE t(s, g AS (s || 'J') UNIQUE); INSERT INTO t VALUES ('J'), ('Z')",
+    ];
+    // Latin-1, GBK, what looks like the beginning or the end of a character, and the characters that
+    // stand for such bytes in this program.
+    let sets: [[&[u8]; 4]; 5] = [
+        [b"\xe4", b"\xf6", b"\xfc", b"\xdf"],
+        [b"\xc4\xe3", b"\xba\xc3", b"\xca\xc0", b"\xbd\xe7"],
+        [b"\xc3", b"\xa4", b"\xf0\x9f\x98", b"\xff"],
+        [b"\xed\xa0\x80", b"\xed\xb0\x80", b"\xc0\x80", b"\xf4\x90\x80\x80"],
+        ["\u{10ffe4}".as_bytes(), b"\xe4", "\u{10fff4}".as_bytes(), "\u{10ff80}".as_bytes()],
+    ];
+    let mut variants = vec![];
+    for sql in definitions {
+        for set in &sets {
+            // The names get their length first, so that the bytes can be exchanged in the file.
+            let letters = *b"JZYp";
+            let mut long = sql.to_string();
+            for (&letter, bytes) in letters.iter().zip(set) {
+                let letter = char::from(letter).to_string();
+                long = long.replace(&letter, &letter.repeat(bytes.len()));
+            }
+            let mut b = file(&long);
+            for (&letter, bytes) in letters.iter().zip(set) {
+                let run = vec![letter; bytes.len()];
+                while let Some(at) = b[100..].windows(run.len()).position(|w| w == run) {
+                    b[100 + at..][..run.len()].copy_from_slice(bytes);
+                }
+            }
+            variants.push((format!("{long} {set:x?}"), b.clone()));
+            // One of these bytes becomes another one.
+            for i in (100..b.len()).filter(|&i| b[i] >= 0x80) {
+                for v in [0xe4, 0xf6, 0x80, 0xff, b'x'] {
+                    let mut c = b.clone();
+                    c[i] = v;
+                    variants.push((format!("{long} {set:x?}: byte {i} is {v:x}"), c));
+                }
+            }
+        }
+    }
+    let sound = compare(&variants);
+    println!("{} variants, {sound} of them sound", variants.len());
+    assert!(sound > 45, "{sound}");
+}
+
+/// Columns that are computed from others, which are computed from others.
+#[test]
+fn chains_of_columns() {
+    let chain = |n: usize, step: &str| -> String {
+        (1..=n).map(|i| format!(", c{i} AS ({})", step.replace('@', &format!("c{}", i - 1)))).collect()
+    };
+    let time = std::time::Instant::now();
+    let mut results = vec![];
+    for (n, step) in [
+        (5, "@ + 1"),
+        (100, "@ + 1"),
+        (300, "@ + 1"),
+        (999, "@"),
+        (1001, "@"),
+        (1500, "@"),
+        (10, "@ + @"),
+        (18, "@ + @"),
+        (60, "@ + @"),
+        (500, "@ + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1"),
+        (5, "hex(@)"),
+    ] {
+        for index in ["", "; CREATE INDEX i ON t(c1)"] {
+            let t = Temp::new("chain");
+            let c = Connection::open(&t.0).unwrap();
+            c.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false).unwrap();
+            c.execute_batch(&format!(
+                "CREATE TABLE t(c0, c1 AS ({})){index}; INSERT INTO t VALUES (3)",
+                step.replace('@', "c0")
+            ))
+            .unwrap();
+            let sql = format!("CREATE TABLE t(c0{} NOT NULL)", chain(n, step));
+            c.execute_batch("PRAGMA writable_schema = ON").unwrap();
+            c.execute("UPDATE sqlite_schema SET sql = ?1 WHERE name = 't'", [&sql]).unwrap();
+            drop(c);
+            let o = sqlite_parcheck::check_file(&t.0).unwrap();
+            // None of these is damaged, and SQLite cannot read some of them.
+            assert_eq!(o.error_count, 0, "{n} {step}: {:?}", o.errors);
+            results.push((n, step, o.incomplete));
+        }
+    }
+    let certain = |n, step| results.iter().filter(|r| (r.0, r.1) == (n, step)).all(|r| !r.2);
+    assert!(certain(5, "@ + 1") && certain(300, "@ + 1") && certain(10, "@ + @"), "{results:?}");
+    assert!(!certain(1001, "@") && !certain(60, "@ + @") && !certain(5, "hex(@)"), "{results:?}");
+    assert!(time.elapsed().as_secs() < 60);
+    // Columns that depend on themselves: SQLite does not look at them, and we do not know them.
+    for (cols, known) in
+        [("a AS (b), b", true), ("a AS (b), b AS (1)", true), ("a AS (a), b", false), ("a AS (b), b AS (a)", false)]
+    {
+        let sql = format!("CREATE TABLE t(x, {cols})");
+        let t = Temp::new("loop");
+        let b = file(&format!(
+            "CREATE TABLE t(x, a, b); INSERT INTO t VALUES (1, 2, 3); UPDATE sqlite_schema SET sql = '{sql}'"
+        ));
+        std::fs::write(&t.0, b).unwrap();
+        let o = sqlite_parcheck::check_file(&t.0).unwrap();
+        let theirs = sqlite_verdict(&t.0).unwrap().is_empty();
+        assert_eq!((o.error_count == 0, o.incomplete), (theirs, !known), "{cols}: {:?}", o.errors);
+    }
+}
+
+/// A column that is not strict about its values, but whose default is not computed here.
+#[test]
+fn uncertain_defaults() {
+    let mut variants = vec![];
+    for ty in ["INT", "INTEGER", "REAL", "TEXT", "BLOB", "ANY"] {
+        for default in
+            ["1", "1.5", "'x'", "'1'", "x'31'", "92233720368547758080", ".23372036854775807", "1e10", "NULL", "-1"]
+        {
+            for not_null in ["", " NOT NULL"] {
+                for strict in ["", " STRICT"] {
+                    let sql = format!("CREATE TABLE t(a INT, x {ty} DEFAULT {default}{not_null}){strict}");
+                    let file = file(&format!(
+                        "CREATE TABLE t(a INT){strict}; INSERT INTO t VALUES (1); UPDATE sqlite_schema SET sql = '{}'",
+                        sql.replace('\'', "''")
+                    ));
+                    variants.push((sql, file));
+                }
+            }
+        }
+    }
+    let t = Temp::new("defaults");
+    let mut seen = [0; 3];
+    for (sql, b) in &variants {
+        std::fs::write(&t.0, b).unwrap();
+        let theirs = sqlite_verdict(&t.0).is_ok_and(|v| v.is_empty());
+        let o = sqlite_parcheck::check_file(&t.0).unwrap();
+        let ours = if o.error_count > 0 { 1 } else { 2 * usize::from(o.incomplete) };
+        assert!(ours == 2 || (ours == 0) == theirs, "{sql}: SQLite: {theirs}, here {:?} {:?}", o.errors, o.notes);
+        seen[ours] += 1;
+    }
+    // Sound, damaged, and rounded numbers in STRICT tables, which are not computed here.
+    assert_eq!(seen, [164, 40, 36]);
+}

@@ -105,10 +105,18 @@ fn theirs(db: &[u8], log: &[u8]) -> Result<u64, String> {
     }
 }
 
+/// Logs without some pages that the file does not have either.
+fn lacks_pages(verdict: &Result<u64, String>) -> bool {
+    verdict.as_ref().is_err_and(|e| e.starts_with("[] ") && e.contains("the file ends before"))
+}
+
 /// Compares many logs; returns how many times each number of rows was seen, and how many errors.
 fn agree(db: &[u8], logs: &[(String, Vec<u8>)]) -> ([usize; 4], usize) {
     let results: Vec<_> = logs.par_iter().map(|(what, l)| (what, ours(db, l), theirs(db, l))).collect();
-    let bad: Vec<_> = results.iter().filter(|(_, a, b)| a.is_err() != b.is_err() || a.is_ok() && a != b).collect();
+    let bad: Vec<_> = results
+        .iter()
+        .filter(|(_, a, b)| !lacks_pages(a) && (a.is_err() != b.is_err() || a.is_ok() && a != b))
+        .collect();
     assert!(bad.is_empty(), "{} of {}: {:#?}", bad.len(), logs.len(), &bad[..bad.len().min(9)]);
     let mut seen = ([0; 4], 0);
     for (_, a, _) in &results {
@@ -217,8 +225,150 @@ fn several_commits() {
     let (rows, errors) = agree(&old, &logs);
     println!("{rows:?} {errors}");
     assert!(rows[1] > 1 && rows[3] > 1 && errors > 1);
-    // The database itself may still be empty.
-    assert_eq!(ours(&[], &first), Ok(3));
+}
+
+/// SQLite takes an empty file for an empty database and deletes the log, with all that is in it.
+#[test]
+fn log_of_an_empty_file() {
+    let (_, new) = versions(512);
+    let log = log_of(&new, 512, false);
+    for db in [&[][..], b"S"] {
+        let t = Temp::new("empty");
+        std::fs::write(&t.0, db).unwrap();
+        std::fs::write(path(&t, "-wal"), &log).unwrap();
+        assert!(check_file(&t.0).is_err_and(|e| e.contains("SQLite would delete")));
+        assert_eq!(sqlite_verdict(&t.0), Ok(vec![]));
+        assert!(!path(&t, "-wal").exists());
+        // Without a commit, nothing is lost.
+        std::fs::write(path(&t, "-wal"), &log[..600]).unwrap();
+        assert_eq!(check_file(&t.0).unwrap().error_count, 0);
+    }
+}
+
+/// A log that claims to have more pages than there could be memory for.
+#[test]
+fn too_many_pages() {
+    let (old, new) = versions(512);
+    for n in [new.len() as u32 / 512 + 1, 100_000, 1 << 21, 0x7fff_fffe, u32::MAX] {
+        let mut log = log_of(&new, 512, false);
+        let last = log.len() - 512 - 24;
+        put(&mut log, last + 4, n);
+        seal(&mut log, 512, false);
+        // The number in the header is right, and smaller.
+        assert_eq!(agree(&old, &[(format!("{n} pages"), log.clone())]), ([0, 0, 0, 1], 0), "{n}");
+        put(&mut log, 32 + 24 + 28, n);
+        seal(&mut log, 512, false);
+        let (ours, theirs) = (ours(&old, &log), theirs(&old, &log));
+        assert!(ours.is_err(), "{n}: {ours:?}, SQLite: {theirs:?}");
+    }
+}
+
+/// Files that end too early, with logs that hold some of the pages.
+#[test]
+fn missing_pages() {
+    for page in [512, 1024] {
+        let (old, new) = versions(page);
+        let (n, frame) = (new.len() / page, 24 + page);
+        let full = log_of(&new, page, false);
+        let mut sound = 0;
+        for len in (old.len().min(2 * page)..=new.len()).step_by(page / 2) {
+            // Any one page is missing in the log, or all after it.
+            let without = |i: usize| [&full[..32 + i * frame], &full[32 + (i + 1) * frame..]].concat();
+            let mut logs = vec![("complete".into(), full.clone()), ("none".into(), vec![])];
+            for i in 1..n - 1 {
+                let mut one = without(i);
+                seal(&mut one, page, false);
+                logs.push((format!("{len} bytes, page {} is not in the log", i + 1), one));
+                let mut rest = full[..32 + i * frame].to_vec();
+                put(&mut rest, 32 + (i - 1) * frame + 4, n as u32);
+                seal(&mut rest, page, false);
+                logs.push((format!("{len} bytes, {i} pages in the log"), rest));
+            }
+            let (rows, _) = agree(&new[..len], &logs);
+            sound += rows.iter().sum::<usize>();
+        }
+        assert!(sound > 10, "{sound}");
+    }
+}
+
+fn theirs_or_empty(db: &[u8]) -> bool {
+    let t = Temp::new("length");
+    std::fs::write(&t.0, db).unwrap();
+    sqlite_verdict(&t.0) == Ok(vec![])
+}
+
+/// Every length of a file.
+#[test]
+fn every_length() {
+    let (_, new) = versions(512);
+    let variants: Vec<_> = (0..=new.len()).map(|n| (format!("{n} bytes"), new[..n].to_vec())).collect();
+    let verdicts: Vec<_> = variants.par_iter().map(|(_, b)| (b.len(), ours(b, &[]))).collect();
+    for (n, v) in verdicts {
+        // SQLite may accept the file if only a part of the last page is missing, or report an I/O error.
+        let partly = new.len() - 512 < n && n < new.len();
+        assert_eq!((v.is_ok(), lacks_pages(&v)), (n < 2 || n == new.len(), partly), "{n} bytes: {v:?}");
+        if !partly {
+            assert_eq!(v.is_ok(), theirs_or_empty(&new[..n]), "{n} bytes");
+        }
+    }
+}
+
+/// SQLite looks for the log and the journal next to the file that a link leads to.
+#[cfg(unix)]
+#[test]
+fn links() {
+    use std::os::unix::fs::symlink;
+    let (old, new) = versions(512);
+    let t = Temp::new("target");
+    std::fs::write(&t.0, &old).unwrap();
+    std::fs::write(path(&t, "-wal"), log_of(&new, 512, false)).unwrap();
+    let dir = std::env::temp_dir().join(format!("parcheck-links-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    let (first, second, folder) = (dir.join("first.db"), dir.join("real/second.db"), dir.join("folder"));
+    symlink(&t.0, &first).unwrap();
+    symlink("../first.db", &second).unwrap();
+    symlink("real", &folder).unwrap();
+    let links = [first, second, folder.join("second.db")];
+    for link in &links {
+        assert_eq!(check_file(link).unwrap().stats.rows, 3);
+        // These belong to nothing.
+        for s in ["-wal", "-journal"] {
+            let mut p = link.clone().into_os_string();
+            p.push(s);
+            std::fs::write(p, [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]).unwrap();
+        }
+        assert_eq!(check_file(link).unwrap().stats.rows, 3);
+    }
+    std::fs::write(path(&t, "-journal"), [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]).unwrap();
+    for link in &links {
+        assert!(check_file(link).is_err_and(|e| e.contains("rollback journal")));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What cannot be read may matter. A folder in place of a file cannot be read by anyone.
+#[test]
+fn unreadable_files() {
+    let (old, _) = versions(512);
+    for s in ["-wal", "-journal"] {
+        let t = Temp::new("unreadable");
+        std::fs::write(&t.0, &old).unwrap();
+        assert_eq!(check_file(&t.0).unwrap().error_count, 0);
+        std::fs::create_dir(path(&t, s)).unwrap();
+        let r = check_file(&t.0);
+        std::fs::remove_dir(path(&t, s)).unwrap();
+        assert!(r.is_err_and(|e| e.contains("cannot ")), "{s}");
+    }
+    assert!(check_file(&std::env::temp_dir()).is_err_and(|e| e.contains("not a regular file")));
+}
+
+/// Opening a pipe would wait forever.
+#[cfg(unix)]
+#[test]
+fn pipes() {
+    let t = Temp::new("pipe");
+    assert!(std::process::Command::new("mkfifo").arg(&t.0).status().unwrap().success());
+    assert!(check_file(&t.0).is_err_and(|e| e.contains("not a regular file")));
 }
 
 #[test]

@@ -79,6 +79,16 @@ pub enum Un {
 }
 
 /// What the text says, before names are looked up.
+/// What a function call has besides its arguments.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Extra {
+    None,
+    /// ORDER BY among the arguments.
+    Order,
+    /// FILTER or OVER.
+    Window,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ast {
     Null,
@@ -104,7 +114,7 @@ pub enum Ast {
     Cast(Box<Ast>, String),
     Collate(Box<Ast>, String),
     /// The flag tells whether ORDER BY, FILTER or OVER was used, which only aggregates allow.
-    Call(String, Vec<Ast>, bool),
+    Call(String, Vec<Ast>, Extra),
 }
 
 /// The limit of SQLite for the arguments of a function.
@@ -231,7 +241,7 @@ impl Ast {
                     "->" | "->>" if prec::CONCAT >= min => {
                         c.i += 1;
                         let rhs = Ast::expr(c, prec::CONCAT + 1, false, depth)?;
-                        lhs = Ast::Call(s.to_string(), vec![lhs, rhs], false);
+                        lhs = Ast::Call(s.to_string(), vec![lhs, rhs], Extra::None);
                         continue;
                     }
                     _ => None,
@@ -325,7 +335,7 @@ impl Ast {
                     if c.kw("escape") {
                         args.push(operand(c)?);
                     }
-                    not(Ast::Call(name.to_string(), args, false), negated)
+                    not(Ast::Call(name.to_string(), args, Extra::None), negated)
                 }
             };
             if let Some(v) = lhs.folded() {
@@ -446,7 +456,11 @@ impl Ast {
             }
             c.need_sym(")")?;
         }
-        let special = query::filter_over(c, distinct, ordered, depth)? || ordered;
+        let special = match query::filter_over(c, distinct, ordered, depth)? {
+            true => Extra::Window,
+            false if ordered => Extra::Order,
+            false => Extra::None,
+        };
         if args.len() > MAX_ARGS {
             return None;
         }
@@ -467,7 +481,7 @@ impl Ast {
     pub fn is_constant(&self) -> bool {
         match self {
             Ast::Name(n, q) => as_bool(n, *q).is_some(),
-            Ast::Qualified(..) | Ast::Rare | Ast::Query => false,
+            Ast::Qualified(..) | Ast::Rare | Ast::Query | Ast::Call(.., Extra::Window) => false,
             a => a.children().iter().all(|c| c.is_constant()),
         }
     }
@@ -492,7 +506,7 @@ impl Ast {
     pub fn literal(&self, enc: Encoding) -> Option<Val<'static>> {
         Some(match self {
             Ast::Null => Val::Null,
-            Ast::Str(s) => Val::Text(Cow::Owned(enc.encode(s))),
+            Ast::Str(s) => Val::Text(Cow::Owned(enc.encode_schema(s))),
             Ast::Blob(b) => Val::Blob(Cow::Owned(b.clone())),
             Ast::Num(n) => number(n, false)?,
             Ast::Un(Un::Neg, a) => match &**a {
@@ -530,18 +544,26 @@ pub fn type_name(c: &mut Cur) -> Option<String> {
     Some(type_text(c, from).0)
 }
 
-/// The type of a column, and whether text was dropped from it, which no STRICT table allows.
+pub struct ColumnType {
+    pub name: String,
+    /// Text was dropped from it, which no STRICT table allows.
+    pub dropped: bool,
+    /// There is one, even if it is empty.
+    pub some: bool,
+}
+
 /// SQLite reads GENERATED ALWAYS as a part of it, and then removes it.
-pub fn column_type(c: &mut Cur) -> Option<(String, bool)> {
+pub fn column_type(c: &mut Cur) -> Option<ColumnType> {
     let from = c.i;
     type_name(c)?;
     let end = c.i;
     if end >= from + 2 && c.t[end - 1].is_kw("always") && c.t[end - 2].is_kw("generated") {
         c.i = end - 2;
     }
-    let ty = type_text(c, from);
+    let (name, dropped) = type_text(c, from);
+    let some = c.i > from;
     c.i = end;
-    Some(ty)
+    Some(ColumnType { name, dropped, some })
 }
 
 /// Everything from token `from` counts, even comments.
@@ -576,7 +598,7 @@ fn is_integer(n: &str) -> bool {
 fn whole(n: &str, aff: Affinity, enc: Encoding) -> Result<Val<'static>, Unsure> {
     let v = match n.parse() {
         Ok(i) => Val::Int(i),
-        Err(_) => Val::Text(Cow::Owned(enc.encode(n))),
+        Err(_) => Val::Text(Cow::Owned(enc.encode_schema(n))),
     };
     let aff = if aff == Affinity::Blob { Affinity::Numeric } else { aff };
     apply_affinity(v, aff, enc)
@@ -642,6 +664,8 @@ pub enum Func {
     Glob,
     /// `likely(x)` and the like: x, but without its collation.
     Same,
+    /// Not computed here, and SQLite may stop with an error.
+    Raises,
 }
 
 #[derive(Clone, Debug)]
@@ -687,7 +711,7 @@ const FUNCTIONS: &str = "-> 2 2 ->> 2 2 abs 1 1 acos 1 1 acosh 1 1 asin 1 1 asin
     sqlite_compileoption_used 1 n sqlite_source_id 0 n sqlite_version 0 n total_changes 0 n \
     avg - - count - - cume_dist - - dense_rank - - first_value - - group_concat - - json_group_array - - \
     json_group_object - - jsonb_group_array - - jsonb_group_object - - lag - - last_value - - lead - - \
-    load_extension - - match - - nth_value - - ntile - - percent_rank - - rank - - row_number - - \
+    load_extension - - match 2 n nth_value - - ntile - - percent_rank - - rank - - row_number - - \
     sqlite_log - - string_agg - - sum - - total - -";
 
 /// Whether SQLite accepts the call; `None` if it has no such function.
@@ -728,7 +752,7 @@ impl Ast {
             }
             Ast::Name(n, q) => match column(n) {
                 Some(c) => c,
-                None if *q == Quote::Double => Expr::Val(Val::Text(Cow::Owned(s.enc.encode(n)))),
+                None if *q == Quote::Double => Expr::Val(Val::Text(Cow::Owned(s.enc.encode_schema(n)))),
                 None => Expr::Val(Val::Int(as_bool(n, *q)?.into())),
             },
             Ast::Qualified(t, n) => {
@@ -749,7 +773,7 @@ impl Ast {
                     && let (None, Some(want)) = (column(n), as_bool(n, *q))
                 {
                     // Whether likely(TRUE) is the number 1 here depends on when SQLite looks at it.
-                    let hinted = b.calls();
+                    let hinted = !matches!(b.without_collate(), Ast::Name(..));
                     return Some(match hinted {
                         true => Expr::Opaque(None, vec![*a]),
                         false => Expr::Truth(a, want, *op == Cmp::IsNot),
@@ -791,7 +815,7 @@ impl Ast {
                 let list: Option<Vec<_>> = args.iter().map(|x| x.resolve(s)).collect();
                 let mut list = list?;
                 match call_allowed(name, args.len(), s.place) {
-                    _ if *special => return None,
+                    _ if *special != Extra::None => return None,
                     None => return Some(Expr::Opaque(Some(name.to_ascii_lowercase()), list)),
                     Some(false) => return None,
                     _ => {}
@@ -823,6 +847,7 @@ impl Ast {
                         }
                         return Some(Expr::Case(None, arms, other));
                     }
+                    f if f.starts_with("json") || ["zeroblob", "unistr", "match"].contains(&f) => Func::Raises,
                     _ => return Some(Expr::Opaque(None, list)),
                 };
                 Expr::Call(f, list, coll)
@@ -902,6 +927,13 @@ impl Ast {
             },
         };
         apply_affinity(v, aff, enc).map(|v| Some(v.into_owned()))
+    }
+
+    fn without_collate(&self) -> &Ast {
+        match self {
+            Ast::Collate(a, _) => a.without_collate(),
+            a => a,
+        }
     }
 
     /// Strips COLLATE and likely().
@@ -1003,15 +1035,27 @@ fn int(b: Option<bool>) -> Val<'static> {
     b.map_or(Val::Null, |b| Val::Int(b.into()))
 }
 
-/// The number that a value counts as in arithmetic.
 fn skip_spaces(t: &[u8]) -> &[u8] {
     &t[t.iter().take_while(|c| b" \t\n\x0b\x0c\r".contains(c)).count()..]
 }
 
+/// Whether text could mean infinity, which only new versions of SQLite know, and only in some places.
+/// In UTF-16, some characters end it.
+fn is_inf(t: &[u8]) -> bool {
+    let t = skip_spaces(t);
+    let t = t.strip_prefix(b"+").or(t.strip_prefix(b"-")).unwrap_or(t);
+    let (word, rest) = t.split_at(t.len().min(3));
+    word.eq_ignore_ascii_case(b"inf") && rest.first().is_none_or(|c| *c == 0 || !c.is_ascii())
+}
+
+/// The number that a value counts as in arithmetic.
 fn numeric<'a>(v: Val<'a>, enc: Encoding) -> Result<Val<'a>, Unsure> {
     let (Val::Text(t) | Val::Blob(t)) = &v else { return Ok(v) };
     // Text that is not entirely a number has a value too, but versions of SQLite disagree on it.
     let t = enc.decode(t);
+    if is_inf(&t) {
+        return Err(Unsure);
+    }
     if !skip_spaces(&t).first().is_some_and(|c| b"+-.0123456789".contains(c)) {
         return Ok(Val::Int(0));
     }
@@ -1064,6 +1108,9 @@ fn truth(v: &Val, enc: Encoding) -> Result<Option<bool>, Unsure> {
 fn prefix_truth(v: &Val, enc: Encoding) -> Result<bool, Unsure> {
     let (Val::Text(t) | Val::Blob(t)) = v else { return Err(Unsure) };
     let t = enc.decode(t);
+    if is_inf(&t) {
+        return Err(Unsure);
+    }
     let mut it = skip_spaces(&t).iter().peekable();
     it.next_if(|c| b"+-".contains(c));
     let mut other = false;
@@ -1131,6 +1178,24 @@ impl Expr {
         f(self) || self.children().iter().any(|c| c.any(f))
     }
 
+    /// Whether SQLite could stop with an error instead of a value.
+    fn may_fail(&self) -> bool {
+        use Func::{Abs, Glob, Like, Raises};
+        match self {
+            Expr::Opaque(Some(_), _) | Expr::Call(Abs | Glob | Like | Raises, ..) => true,
+            // The most common ones, as this is asked for every row.
+            Expr::Val(_) | Expr::Col(_) => false,
+            Expr::Un(_, a) | Expr::IsNull(a) => a.may_fail(),
+            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b, _) => a.may_fail() || b.may_fail(),
+            e => e.children().into_iter().any(Expr::may_fail),
+        }
+    }
+
+    /// The height of the tree, and how many nodes it has.
+    pub fn extent(&self) -> (usize, usize) {
+        self.children().iter().map(|c| c.extent()).fold((1, 1), |(h, n), (a, b)| (h.max(a + 1), n + b))
+    }
+
     fn has_collate(&self) -> bool {
         self.any(&|e| matches!(e, Expr::Collate(..)))
     }
@@ -1138,7 +1203,7 @@ impl Expr {
     /// False if some part is never computed.
     pub fn is_certain(&self, col_ok: &dyn Fn(usize) -> bool) -> bool {
         !self.any(&|e| match e {
-            Expr::Opaque(..) => true,
+            Expr::Opaque(..) | Expr::Call(Func::Raises, ..) => true,
             Expr::Col(c) => !col_ok(*c),
             e => e.collations().iter().any(|c| matches!(c, Coll::Unknown(_))),
         })
@@ -1191,7 +1256,7 @@ impl Expr {
     pub fn eval<'v>(&'v self, row: &'v dyn Row, enc: Encoding) -> Result<Val<'v>, Unsure> {
         Ok(match self {
             Expr::Val(v) => v.borrow(),
-            Expr::Opaque(..) => return Err(Unsure),
+            Expr::Opaque(..) | Expr::Call(Func::Raises, ..) => return Err(Unsure),
             Expr::Col(c) => row.col(*c)?,
             Expr::Rowid => row.rowid(),
             Expr::Collate(e, _) | Expr::Un(Un::Plus, e) => e.eval(row, enc)?,
@@ -1204,11 +1269,15 @@ impl Expr {
             Expr::Bin(op @ (Bin::And | Bin::Or), a, b) => {
                 // One side can settle the result, even if the other is uncertain.
                 let stop = *op == Bin::Or;
-                let a = a.test(row, enc);
-                if a == Ok(Some(stop)) {
+                let first = a.test(row, enc);
+                if first == Ok(Some(stop)) && !b.may_fail() {
                     return Ok(int(Some(stop)));
                 }
-                match (a, b.test(row, enc)) {
+                match (first, b.test(row, enc)) {
+                    // Unless SQLite gives up with an error before it gets there.
+                    (Err(Unsure), Ok(_)) if a.may_fail() => return Err(Unsure),
+                    (Ok(_), Err(Unsure)) => return Err(Unsure),
+                    (Ok(Some(a)), _) if a == stop => int(Some(stop)),
                     (_, Ok(Some(b))) if b == stop => int(Some(stop)),
                     (Ok(Some(_)), Ok(Some(_))) => int(Some(!stop)),
                     (Ok(_), Ok(_)) => Val::Null,
@@ -1396,7 +1465,9 @@ fn cast<'a>(v: Val<'a>, to: Affinity, enc: Encoding) -> Result<Val<'a>, Unsure> 
     Ok(match (v, to) {
         (Val::Null, _) => Val::Null,
         // Half a character at the end is dropped by some versions of SQLite only.
-        (Val::Blob(t), Affinity::Text) if enc != Encoding::Utf8 && t.len() % 2 == 1 => return Err(Unsure),
+        (Val::Blob(t) | Val::Text(t), Affinity::Text) if enc != Encoding::Utf8 && t.len() % 2 == 1 => {
+            return Err(Unsure);
+        }
         (Val::Text(t) | Val::Blob(t), Affinity::Text) => Val::Text(t),
         (Val::Text(t) | Val::Blob(t), Affinity::Blob) => Val::Blob(t),
         (v, Affinity::Text) => apply(&v, Some(Affinity::Text), enc)?,
@@ -1431,6 +1502,10 @@ fn leading<'a>(v: Val<'a>, enc: Encoding) -> Result<Val<'a>, Unsure> {
     let (Val::Text(t) | Val::Blob(t)) = &v else { return Err(Unsure) };
     let t = enc.decode(t);
     let t = skip_spaces(&t);
+    // The end of the number, for some versions, but not of the text.
+    if is_inf(t) || t.contains(&0) {
+        return Err(Unsure);
+    }
     let sign = usize::from(t.first().is_some_and(|c| b"+-".contains(c)));
     let end = sign + t[sign..].iter().take_while(|c| c.is_ascii_digit()).count();
     let digit = |i: usize| t.get(i).is_some_and(u8::is_ascii_digit);
@@ -1466,7 +1541,7 @@ fn arith(op: Bin, a: Val, b: Val, enc: Encoding) -> Result<Val<'static>, Unsure>
             Val::Blob(b) if enc == Encoding::Utf8 => Ok(b.into_owned()),
             Val::Blob(_) => Err(Unsure),
             v => match apply(&v, Some(Affinity::Text), enc)? {
-                Val::Text(t) => Ok(t.into_owned()),
+                Val::Text(t) if enc == Encoding::Utf8 || t.len() % 2 == 0 => Ok(t.into_owned()),
                 _ => Err(Unsure),
             },
         };
@@ -1489,6 +1564,19 @@ fn arith(op: Bin, a: Val, b: Val, enc: Encoding) -> Result<Val<'static>, Unsure>
                 }
             }
         }));
+    }
+    // SQLite takes the integers for % from the text, where 1e1 is 1.
+    let has_exponent = |v: &Val| match v {
+        Val::Text(t) | Val::Blob(t) => {
+            let t = enc.decode(t);
+            let number = |c: &&u8| b"+-.0123456789".contains(c);
+            let mut rest = skip_spaces(&t).iter().skip_while(number);
+            skip_spaces(&t).first().is_some_and(|c| number(&c)) && rest.next().is_some_and(|c| b"eE".contains(c))
+        }
+        _ => false,
+    };
+    if op == Bin::Rem && (has_exponent(&a) || has_exponent(&b)) {
+        return Err(Unsure);
     }
     let number = if op == Bin::Div { numeric } else { leading };
     let (a, b) = (number(a, enc)?, number(b, enc)?);
@@ -1646,7 +1734,14 @@ mod tests {
             assert_eq!(resolve(sql, Place::IndexKey).is_some(), index);
         }
         assert_eq!(resolve("lower(custom(i))", Place::Check).unwrap().unknown_function(), Some("custom"));
-        for sql in ["t = 'x' COLLATE mine", "CASE t COLLATE mine WHEN 'x' THEN 1 END", "t COLLATE mine IN ('x', 'y')"] {
+        for sql in [
+            "t = 'x' COLLATE mine",
+            "CASE t COLLATE mine WHEN 'x' THEN 1 END",
+            "t COLLATE mine IN ('x', 'y')",
+            "t COLLATE mine BETWEEN 'x' AND 'y'",
+            "t BETWEEN 'x' AND 'y' COLLATE mine",
+            "nullif(t COLLATE mine, 'x')",
+        ] {
             assert_eq!(resolve(sql, Place::Check).unwrap().unknown_collation(), Some("MINE"), "{sql}");
         }
     }
@@ -1744,12 +1839,6 @@ mod tests {
                 cols.join(",")
             ))
             .unwrap();
-            let mut q = c.prepare("SELECT *, rowid FROM tab").unwrap();
-            let rows: Vec<Vec<Val>> = q
-                .query_map([], |r| Ok((0..=COLS.len()).map(|i| own(r.get_ref_unwrap(i), enc)).collect()))
-                .unwrap()
-                .map(Result::unwrap)
-                .collect();
             let info: Vec<ColInfo> = COLS
                 .iter()
                 .map(|(n, t)| ColInfo {
@@ -1758,8 +1847,15 @@ mod tests {
                     coll: if *n == "u" { Coll::NoCase } else { Coll::Binary },
                 })
                 .collect();
-            drop(q);
-            Bench { c, info, rows, enc, good: 0, bad: 0, sure: 0, unsure: 0, problems: vec![] }
+            let mut b = Bench { c, info, rows: vec![], enc, good: 0, bad: 0, sure: 0, unsure: 0, problems: vec![] };
+            b.read_rows();
+            b
+        }
+
+        fn read_rows(&mut self) {
+            let mut q = self.c.prepare("SELECT *, rowid FROM tab ORDER BY rowid").unwrap();
+            let read = |r: &rusqlite::Row| Ok((0..=COLS.len()).map(|i| own(r.get_ref_unwrap(i), self.enc)).collect());
+            self.rows = q.query_map([], read).unwrap().map(Result::unwrap).collect();
         }
 
         /// Both must accept it or neither, and the values must be equal unless declared uncertain.
@@ -1798,6 +1894,8 @@ mod tests {
             let mut it = q.query([]).unwrap();
             for row in rows.iter() {
                 let values = Values(row);
+                // The sign of zero makes no difference anywhere.
+                let show = |v: &Val| format!("{v:?}").replace("(-0.0)", "(0.0)");
                 let ours = e.eval(&values, enc);
                 let theirs = match it.next() {
                     Ok(Some(r)) => own(r.get_ref_unwrap(0), enc),
@@ -1806,7 +1904,6 @@ mod tests {
                         if let Ok(v) = ours
                             && !sql.contains("->>")
                             && !sql.contains("like (")
-                            && !sql.contains("abs (")
                         {
                             problems.push(format!("{sql}\n    SQLite fails, here {v:?}"));
                         }
@@ -1815,7 +1912,7 @@ mod tests {
                 };
                 match ours {
                     Err(Unsure) => *unsure += 1,
-                    Ok(v) if format!("{v:?}") == format!("{theirs:?}") => *sure += 1,
+                    Ok(v) if show(&v) == show(&theirs) => *sure += 1,
                     Ok(v) => problems.push(format!("{sql}\n    for {row:?}\n    SQLite: {theirs:?}, here: {v:?}")),
                 }
             }
@@ -1833,6 +1930,7 @@ mod tests {
             ValueRef::Null => Val::Null,
             ValueRef::Integer(i) => Val::Int(i),
             ValueRef::Real(r) => Val::Real(r),
+            ValueRef::Text(t) if enc == Encoding::Utf8 => Val::Text(Cow::Owned(t.to_vec())),
             // SQLite hands out text as UTF-8.
             ValueRef::Text(t) => Val::Text(Cow::Owned(enc.encode(&String::from_utf8_lossy(t)))),
             ValueRef::Blob(t) => Val::Blob(Cow::Owned(t.to_vec())),
@@ -2086,7 +2184,7 @@ mod tests {
             ("@ - #", 1219, 1219),
             ("@ * #", 1219, 1219),
             ("@ / #", 1963, 1963),
-            ("@ % #", 1219, 1219),
+            ("@ % #", 1596, 1596),
             ("@ || #", 2052, 2823),
             ("@ & #", 1963, 1963),
             ("@ | #", 1963, 1963),
@@ -2155,6 +2253,171 @@ mod tests {
     fn against_sqlite_utf16() {
         against_sqlite(3, Encoding::Utf16le);
         against_sqlite(4, Encoding::Utf16be);
+    }
+
+    /// The same with fewer shapes, but with values on which programs like to disagree.
+    #[test]
+    fn strange_values() {
+        use rusqlite::types::Value as V;
+        let integers =
+            [0, 1, -1, 5, i64::MAX, i64::MIN, i64::MIN + 1, i64::MAX - 1, 1 << 53, (1 << 53) + 1, -(1 << 53) - 1]
+                .into_iter()
+                .chain([1 << 47, 1 << 51, 1 << 52, 1 << 62, 1_700_000_000_000_000_000, 9_223_372_036_854_774_784]);
+        let reals = [0.0, -0.0, 0.5, -0.5, 1.5, 5.0, -1.0, 9_223_372_036_854_774_784.0, 1e15, 1e16, 1e18, 1e19, 1e300]
+            .into_iter()
+            .chain([1e-300, 5e-324, f64::INFINITY, f64::NEG_INFINITY, 1.7e18, -9_223_372_036_854_775_808.0])
+            .chain([47, 51, 52, 53, 63].map(|n| 2f64.powi(n)));
+        let texts = "|0|-0|+0|-0.0|0.0|5| 5|5 |5.0|5e0|+5|5x|-5x|0x10|1e1|1e|1e+|.5|5.|.|-|+|e5|inf|Inf|INF|-inf|+inf| inf|inf |infinity|nan|NaN|\
+                     info|\t-Inf|- 5|--5|+-5|9223372036854775807|9223372036854775808|-9223372036854775808|-9223372036854775809|\
+                     9007199254740993|9007199254740992.0|1e19|2251799813685248|12345678901234567890x|abc|ABC|aBc |abc  |abc\t|\u{e9}|\
+                     \u{c9}|\u{df}|\u{130}|\u{212a}|\u{17f}|\u{1f600}|a\u{1f600}b|%|_|a%|[a-c]*|a\0b|a\0B|\x005|5\0|\u{a0}5|\x0b5\x0c|\
+                     1_000|\u{ff10}|\u{663}|true|x'41'|\u{feff}5|[]]|^|a-b|inf\u{2014} x|inf\0x|1.5e3|25e-1|10.0";
+        let blobs = [
+            &b""[..],
+            b"5",
+            b"abc",
+            b"inf",
+            b"-0.0",
+            b"5\0",
+            b"\0",
+            b"a\0b",
+            b"1.5",
+            b"5\x005\0",
+            b"0",
+            b"\x005",
+            b" 5",
+        ]
+        .into_iter()
+        .chain([&b"i\0n\0f\0"[..], b"\0i\0n\0f", b"1e1", b"1\0e\x001\0", b"\0-\x001"]);
+        let mut values: Vec<V> = vec![V::Null];
+        values.extend(integers.map(V::Integer));
+        values.extend(reals.map(V::Real));
+        values.extend(texts.split('|').map(|t| V::Text(t.into())));
+        values.extend(blobs.map(|b| V::Blob(b.to_vec())));
+
+        const MORE: [&str; 22] = [
+            "i",
+            "t",
+            "b",
+            "r",
+            "n",
+            "u",
+            "0",
+            "1",
+            "-1",
+            "2",
+            "7",
+            "-2.5",
+            "62",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "'5'",
+            "'inf'",
+            "x'35'",
+            "''",
+            "NULL",
+            "TRUE",
+            "'abc'",
+        ];
+        const BIN: [&str; 24] = [
+            "+", "-", "*", "/", "%", "||", "&", "|", "<<", ">>", "=", "<>", "<", "<=", ">", "AND", "OR", "AND", "OR",
+            "IS", "IS NOT", "LIKE", "GLOB", "%",
+        ];
+        fn make(r: &mut dyn FnMut(usize) -> usize, depth: usize) -> String {
+            if depth == 0 || r(8) == 0 {
+                return MORE[r(MORE.len())].into();
+            }
+            let d = depth - 1;
+            let a = make(r, d);
+            match r(19) {
+                0..=6 => format!("({a}) {} ({})", BIN[r(BIN.len())], make(r, d)),
+                7 => format!("{} {} {}", MORE[r(MORE.len())], BIN[r(BIN.len())], MORE[r(MORE.len())]),
+                8 => format!("{}({a})", ["-", "+", "~", "NOT "][r(4)]),
+                9 => format!(
+                    "({a}) {}",
+                    ["ISNULL", "NOTNULL", "IS TRUE", "IS NOT FALSE", "IS NOT TRUE", "IS FALSE"][r(6)]
+                ),
+                10 => format!("({a}) {} ({}) AND ({})", ["BETWEEN", "NOT BETWEEN"][r(2)], make(r, d), make(r, d)),
+                11 => format!("({a}) {} ({}, {})", ["IN", "NOT IN"][r(2)], make(r, d), make(r, d)),
+                12 => format!("CAST({a} AS {})", ["TEXT", "INT", "REAL", "BLOB", "NUMERIC"][r(5)]),
+                13 => format!("({a}) COLLATE {}", ["nocase", "rtrim", "binary"][r(3)]),
+                14 => format!("CASE {a} WHEN {} THEN {} ELSE {} END", make(r, d), make(r, d), make(r, d)),
+                15 => format!(
+                    "substr({a}, {})",
+                    ["1", "2", "-2", "1, 2", "-2, 1", "3, -2", "2, 100", "-9, 8", "-1, -1"][r(9)]
+                ),
+                16 => format!("({a}) IS likely(TRUE) COLLATE nocase"),
+                _ => format!("{}({a})", ["lower", "upper", "length", "abs", "abs", "typeof", "likely"][r(7)]),
+            }
+        }
+        let rounds = std::env::var("EXPR_ROUNDS").map_or(20_000, |s| s.parse().unwrap()) / 10;
+        let all = [Encoding::Utf8, Encoding::Utf16le, Encoding::Utf16be, Encoding::Utf8];
+        let counts: Vec<_> = all
+            .into_par_iter()
+            .enumerate()
+            .map(|(k, enc)| {
+                let mut x = (k as u64 + 77).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let mut r = move |n: usize| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 20) as usize % n
+                };
+                let mut bench = Bench::new(enc);
+                bench.c.execute_batch("DELETE FROM tab").unwrap();
+                for n in 0..values.len() * 2 {
+                    // At first the same value everywhere, and then a mixture.
+                    let row: Vec<&V> =
+                        (0..COLS.len()).map(|_| values.get(n).unwrap_or(&values[r(values.len())])).collect();
+                    let _ =
+                        bench.c.execute("INSERT INTO tab VALUES (?, ?, ?, ?, ?, ?)", rusqlite::params_from_iter(row));
+                }
+                bench.read_rows();
+                for (n, _) in COLS {
+                    for f in [
+                        "CAST(@ AS INT)",
+                        "CAST(@ AS REAL)",
+                        "CAST(@ AS NUMERIC)",
+                        "CAST(@ AS TEXT)",
+                        "CAST(@ AS BLOB)",
+                        "@ + 0",
+                        "@ * 1",
+                        "-@",
+                        "abs(@)",
+                        "NOT @",
+                        "@ IS TRUE",
+                        "@ % 7",
+                        "7 % @",
+                        "@ & -1",
+                        "typeof(@)",
+                        "@ / 2",
+                        "length(@)",
+                        "lower(@)",
+                        "upper(@)",
+                        "@ || ''",
+                        "@ > 5",
+                        "@ + 0 < 1000",
+                        "abs(@) > 0 OR 1 = 1",
+                        "abs(@) > 0 AND 0 = 1",
+                        "1 = 1 OR abs(@)",
+                        "@ IN (1, abs(@))",
+                        "@ IS likelihood(TRUE, 0.5) COLLATE nocase",
+                    ] {
+                        bench.check(&f.replace('@', n));
+                    }
+                }
+                for _ in 0..rounds {
+                    let depth = 1 + r(3);
+                    let sql = make(&mut r, depth);
+                    bench.check(&sql);
+                }
+                let counts = (bench.sure, bench.unsure);
+                bench.finish();
+                counts
+            })
+            .collect();
+        println!("equal and uncertain values: {counts:?}");
+        assert!(counts.iter().all(|(sure, unsure)| sure > unsure));
     }
 
     #[test]

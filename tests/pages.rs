@@ -123,7 +123,8 @@ fn every_value_in_the_file_header() {
     for len in (0..b.len()).step_by(61).chain((1..5).map(|n| b.len() - n * PAGE)) {
         variants.push((format!("{len} of {} bytes", b.len()), b[..len].to_vec()));
     }
-    let sound = compare(&variants);
+    // SQLite may accept a last page that is cut, or report an I/O error.
+    let sound = compare_except(&variants, |errors| errors.is_empty());
     println!("{} variants, {sound} of them sound", variants.len());
 }
 
@@ -569,4 +570,169 @@ fn every_short_record() {
     });
     println!("{} variants, {sound} of them sound", variants.len());
     assert!(sound > 50 && sound < variants.len() / 2);
+}
+
+/// Lengths of payloads, written in up to nine bytes with any content.
+#[test]
+fn every_way_to_write_a_length() {
+    let table = file(0, "CREATE TABLE t(a)");
+    let index = file(0, "CREATE TABLE t(a); CREATE INDEX i ON t(a)");
+    let row = leaf(13, &[(&[1], &[&(9, vec![])])]);
+    let mut r = Rng(9);
+    let mut variants = vec![];
+    for n in 0..6000 {
+        let record: &[u8] = if n % 2 == 0 { &[2, 9] } else { &[3, 9, 1, 1] };
+        let len = record.len() as u8;
+        let mut length: Vec<u8> = (0..r.below(9)).map(|_| [0x80, 0x80, 0x80, 0x81, 0x90, 0xff][r.below(6)]).collect();
+        length.push([len, len, len, 0, 1, len | 0x80][r.below(6)]);
+        // The content of the cell can begin with zero, too.
+        let mut cell = [&length[..], &[1], record, &[0; 3]].concat();
+        if n % 7 == 0 {
+            cell[length.len() + 1] = 0;
+        }
+        let page = |kind: u8, cell: &[u8]| {
+            let mut p = vec![0; PAGE];
+            p[PAGE - cell.len()..].copy_from_slice(cell);
+            p[0] = kind;
+            set(&mut p, 3, 2, 1);
+            set(&mut p, 5, 2, PAGE - cell.len());
+            set(&mut p, 8, 2, PAGE - cell.len());
+            p
+        };
+        for spare in 0..=3 {
+            let c = &cell[..cell.len() - spare];
+            variants.push((format!("row {c:x?}"), [&table[..PAGE], &page(13, c)].concat()));
+        }
+        let entry = [&length[..], &[3, 9, 9]].concat();
+        variants.push((format!("entry {entry:x?}"), [&index[..PAGE], &row, &page(10, &entry)].concat()));
+    }
+    let sound = compare(&variants);
+    println!("{} variants, {sound} of them sound", variants.len());
+    assert!(sound > 500 && sound < variants.len() / 2);
+}
+
+/// SQLite reads no more than 98,307 bytes of the header of a record.
+#[test]
+fn long_headers() {
+    for n in [98_300, 98_306, 98_307, 98_308, 98_309, 120_000] {
+        // The header alone, all values are NULL.
+        let mut record = vec![0; n];
+        record[..3].copy_from_slice(&[0x80 | (n >> 14) as u8, 0x80 | (n >> 7 & 127) as u8, (n & 127) as u8]);
+        let mut b = file(0, "CREATE TABLE t(a)")[..PAGE].to_vec();
+        let local = (PAGE - 12) * 32 / 255 - 23;
+        let local = match local + (n - local) % (PAGE - 4) {
+            k if k <= PAGE - 35 => k,
+            _ => local,
+        };
+        let mut p = vec![0; PAGE];
+        let cell = [&record[..3], &[1], &record[..local], &3u32.to_be_bytes()].concat();
+        p[PAGE - cell.len()..].copy_from_slice(&cell);
+        p[0] = 13;
+        set(&mut p, 3, 2, 1);
+        set(&mut p, 5, 2, PAGE - cell.len());
+        set(&mut p, 8, 2, PAGE - cell.len());
+        b.extend(p);
+        let pages = (n - local).div_ceil(PAGE - 4);
+        for i in 0..pages {
+            b.extend(if i + 1 < pages { i as u32 + 4 } else { 0 }.to_be_bytes());
+            b.extend([0; PAGE - 4]);
+        }
+        let (count, b) = (b.len() / PAGE, &mut b);
+        set(b, 28, 4, count);
+        assert_eq!(compare(&[(format!("{n} bytes"), b.clone())]), usize::from(n <= 98_307), "{n}");
+    }
+}
+
+/// Long values that nobody needs are not kept: this must not change any verdict.
+#[test]
+fn long_values() {
+    let types =
+        ["", "TEXT", "INT", "REAL", "BLOB NOT NULL", "TEXT NOT NULL", "NUMERIC UNIQUE", "TEXT COLLATE NOCASE UNIQUE"];
+    let ends =
+        [")", ", CHECK (length(c) <> 3))", ", d AS (substr(c, 2, 5)) UNIQUE)", ", PRIMARY KEY (b, a)) WITHOUT ROWID"];
+    // Text, a number as text, the same with different ends, and blobs.
+    let values = ["printf('%.*c', x * 97, 'x') || x", "printf('%.*c', 990 + x, '1')", "zeroblob(x * 101)", "x", "NULL"];
+    let mut variants = vec![];
+    let mut r = Rng(5);
+    for (i, end) in ends.iter().enumerate() {
+        for (j, kind) in types.iter().enumerate() {
+            let t = Temp::new("long");
+            let c = Connection::open(&t.0).unwrap();
+            c.execute_batch(&format!(
+                "PRAGMA page_size = {PAGE}; CREATE TABLE t(a, b {kind}, c{end}; CREATE INDEX i ON t(a) WHERE b > 0;
+                 CREATE INDEX k ON t(c, a);"
+            ))
+            .unwrap();
+            for x in 1..=24 {
+                let mut v =
+                    || values[r.below(values.len())].replace('x', &x.to_string()).replace(&format!("'{x}'"), "'x'");
+                let (a, b, d) = (v(), v(), v());
+                let _ = c.execute(&format!("INSERT INTO t(a, b, c) VALUES ({a}, {b}, {d})"), []);
+            }
+            if (i + j) % 2 == 0 {
+                c.execute_batch("DROP INDEX i; DROP INDEX k").unwrap();
+            }
+            drop(c);
+            let b = std::fs::read(&t.0).unwrap();
+            variants.push((format!("{kind} {end}"), b.clone()));
+            for _ in 0..150 {
+                let mut c = b.clone();
+                for _ in 0..=r.below(2) {
+                    let at = PAGE + r.below(b.len() - PAGE);
+                    c[at] = [0, 1, b'1', b'x', b'X', c[at].wrapping_add(1), c[at].wrapping_sub(2), 0x80][r.below(8)];
+                }
+                variants.push((format!("{kind} {end}"), c));
+            }
+        }
+    }
+    let sound = compare_except(&variants, |errors| {
+        errors.iter().all(|e| e.contains("reserved serial type") || e.contains("record"))
+    });
+    println!("{} variants, {sound} of them sound", variants.len());
+    assert!(sound > 500 && sound < variants.len() * 3 / 4);
+}
+
+/// Pages that lead back to themselves, in an index whose condition cannot be computed.
+#[test]
+fn endless_index() {
+    let mut b =
+        file(0, "CREATE TABLE t(a, b); INSERT INTO t VALUES (1, 2.5); CREATE INDEX i ON t(a) WHERE round(b) > 2");
+    let p = 2 * PAGE;
+    let mut page = vec![0; PAGE];
+    for i in 0..4 {
+        page[PAGE - 8 * (i + 1)..][..8].copy_from_slice(&[0, 0, 0, 3, 3, 3, 9, 9]);
+        set(&mut page, 12 + 2 * i, 2, PAGE - 8 * (i + 1));
+    }
+    page[0] = 2;
+    set(&mut page, 3, 2, 4);
+    set(&mut page, 5, 2, PAGE - 32);
+    set(&mut page, 8, 4, 3);
+    b[p..p + PAGE].copy_from_slice(&page);
+    assert_eq!(compare(&[("loop".into(), b)]), 0);
+}
+
+/// Triggers have no pages, but SQLite accepts any number there, and does not count it.
+#[test]
+fn pages_of_triggers() {
+    let sql =
+        "PRAGMA auto_vacuum = 1; CREATE TABLE t(a); CREATE INDEX i ON t(a); INSERT INTO t VALUES (zeroblob(2000));
+               CREATE TRIGGER r AFTER INSERT ON t BEGIN SELECT 1; END;";
+    let mut variants = vec![];
+    for root in 0..12 {
+        let t = Temp::new("trigger");
+        std::fs::write(&t.0, file(0, sql)).unwrap();
+        let c = Connection::open(&t.0).unwrap();
+        let edit = format!("PRAGMA writable_schema = 1; UPDATE sqlite_schema SET rootpage = {root} WHERE name = 'r'");
+        c.execute_batch(&edit).unwrap();
+        drop(c);
+        let b = std::fs::read(&t.0).unwrap();
+        for highest in 0..12 {
+            let mut c = b.clone();
+            set(&mut c, 52, 4, highest);
+            variants.push((format!("root {root}, highest {highest}"), c));
+        }
+    }
+    let sound = compare(&variants);
+    println!("{sound} of {}", variants.len());
+    assert!(sound > 5 && sound < 15);
 }
