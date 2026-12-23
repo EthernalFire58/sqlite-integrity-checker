@@ -75,6 +75,35 @@ fn logical_damage() {
     logical("leak", &t, "DELETE FROM sqlite_schema WHERE name='ia'; PRAGMA schema_version=1000;", "never used");
 }
 
+/// Programs with their own lower() write files that look damaged; the output has to say so, but only
+/// where that is possible.
+#[test]
+fn note_about_letters() {
+    let notes = |table: &str, index: &str, set: &str| {
+        let t = Temp::new("letters");
+        let c = Connection::open(&t.0).unwrap();
+        c.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false).unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA ignore_check_constraints = ON; PRAGMA writable_schema = ON; CREATE TABLE t(id INTEGER PRIMARY KEY, {table}); CREATE INDEX i ON t({index});
+             INSERT INTO t(id, a) VALUES (1, 'A'), (2, 'b'); CREATE TEMP TABLE k AS SELECT * FROM sqlite_schema WHERE name = 'i';
+             DELETE FROM sqlite_schema WHERE name = 'i'; PRAGMA schema_version = 100; UPDATE t SET a = '{set}' WHERE id = 1;
+             INSERT INTO sqlite_schema SELECT * FROM k; PRAGMA schema_version = 200;"
+        ))
+        .unwrap();
+        drop(c);
+        let o = check_file(&t.0).unwrap();
+        assert_eq!(o.error_count > 0, sqlite_verdict(&t.0) != Ok(vec![]), "{:?}", o.errors);
+        (o.error_count > 0, o.notes.iter().filter(|n| n.contains("ICU")).count())
+    };
+    assert_eq!(notes("a", "lower(a)", "z"), (true, 1));
+    assert_eq!(notes("a", "id) WHERE (a LIKE 'a'", "z"), (true, 1));
+    assert_eq!(notes("a, g AS (upper(a))", "g", "z"), (true, 1));
+    assert_eq!(notes("a", "a", "z"), (true, 0));
+    assert_eq!(notes("a", "lower(a)", "a"), (false, 0));
+    assert_eq!(notes("a CHECK (a = upper(a) OR a = 'b')", "id", "z"), (true, 1));
+    assert_eq!(notes("a CHECK (a <> 'z')", "id", "z"), (true, 0));
+}
+
 fn env(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |v| v.parse().unwrap())
 }
