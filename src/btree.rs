@@ -165,6 +165,12 @@ impl Page<'_> {
         Ok(pc)
     }
 
+    /// Notices early that cells overlap, as thousands of them at one place would take very long to read.
+    fn room(left: &mut usize, start: usize, end: usize) -> Result<(), String> {
+        *left = left.checked_sub(end - start).ok_or("cells overlap")?;
+        Ok(())
+    }
+
     /// Cells, free blocks and fragments must cover the content area exactly once.
     fn coverage(&self, mut used: Vec<(usize, usize)>, usable: usize) -> Result<(), String> {
         let mut at = be16(self.data, self.hdr + 1).unwrap_or(0);
@@ -421,9 +427,11 @@ impl<V: Visit> Walk<'_, V> {
         let mut used = Vec::with_capacity(if self.verify { p.cells + 8 } else { 0 });
         let (mut rec, mut prev) = (Vec::new(), Vec::new());
         let mut prev_id = 0;
+        let mut room = u - p.content;
         for i in 0..p.cells {
             let start = p.cell(i, u)?;
             let (rowid, end) = self.cell(no, p.data, start, true, &mut rec).map_err(|e| format!("cell {i}: {e}"))?;
+            Page::room(&mut room, start, end)?;
             t.rows += 1;
             self.visit.row(&mut t.acc, rowid, &rec);
             if i == 0 {
@@ -456,6 +464,7 @@ impl<V: Visit> Walk<'_, V> {
         let mut kids = Vec::with_capacity(p.cells + 1);
         let mut seps = Vec::with_capacity(p.cells);
         let mut rec = Vec::new();
+        let mut room = u - p.content;
         for i in 0..p.cells {
             let start = p.cell(i, u)?;
             kids.push(be32(p.data, start).unwrap_or(0));
@@ -467,6 +476,7 @@ impl<V: Visit> Walk<'_, V> {
                 at
             } else {
                 let (_, end) = self.cell(no, p.data, start, false, &mut rec).map_err(|e| format!("cell {i}: {e}"))?;
+                Page::room(&mut room, start, end)?;
                 t.rows += 1;
                 self.visit.row(&mut t.acc, 0, &rec);
                 seps.push(self.own(0, &rec));

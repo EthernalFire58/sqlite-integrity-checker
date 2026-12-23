@@ -744,3 +744,32 @@ fn pages_of_triggers() {
     println!("{sound} of {}", variants.len());
     assert!(sound > 5 && sound < 15);
 }
+
+/// Thousands of cells at the same place, whose header takes long to read.
+#[test]
+fn many_cells_at_one_place() {
+    let page = 65536;
+    let t = Temp::new("overlap");
+    let c = Connection::open(&t.0).unwrap();
+    c.execute_batch("PRAGMA page_size = 65536; CREATE TABLE t(a); INSERT INTO t VALUES (1)").unwrap();
+    drop(c);
+    let mut b = std::fs::read(&t.0).unwrap();
+    // One record of 30,000 values without content, and 15,000 cells that all start there.
+    let at = page - 30_010;
+    let p = &mut b[page..];
+    set(p, 0, 1, 13);
+    set(p, 3, 2, 15_000);
+    set(p, 5, 2, at);
+    for i in 0..15_000 {
+        set(p, 8 + 2 * i, 2, at);
+    }
+    let n = 30_003usize;
+    let varint = [0x80 | (n >> 14) as u8, 0x80 | (n >> 7 & 127) as u8, (n & 127) as u8];
+    p[at..at + 7].copy_from_slice(&[&varint[..], &[1], &varint[..]].concat());
+    p[at + 7..].fill(0);
+    std::fs::write(&t.0, b).unwrap();
+    let time = std::time::Instant::now();
+    let o = sqlite_parcheck::check_file(&t.0).unwrap();
+    assert!(o.errors.iter().any(|e| e.contains("cells overlap")), "{:?}", o.errors);
+    assert!(time.elapsed().as_secs() < 5, "{:?}", time.elapsed());
+}
