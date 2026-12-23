@@ -44,6 +44,50 @@ impl Drop for Temp {
     }
 }
 
+/// Overwrites a few bytes.
+pub fn damage(r: &mut Rng, b: &mut [u8]) {
+    let page = match (b[16], b[17]) {
+        (0, 1) => 65536,
+        (h, l) => usize::from(h) << 8 | usize::from(l),
+    };
+    for _ in 0..1 + r.below(3) {
+        let p = r.below((b.len() / page).max(1)) * page;
+        // Page headers and cell pointers are the interesting part.
+        let at = if r.below(2) == 0 { p + r.below(40) } else { p + r.below(page) };
+        // The file header decides whether the file is a database at all; tested elsewhere.
+        let at = if at < 28 { 100 + at } else { at } % b.len();
+        b[at] = match r.below(4) {
+            0 => 0,
+            1 => 0xff,
+            2 => b[at] ^ 1 << r.below(8),
+            _ => r.bits() as u8,
+        };
+    }
+}
+
+/// Replaces a few letters in a definition, keeping its length.
+pub fn damage_sql(r: &mut Rng, b: &mut [u8]) {
+    let starts: Vec<usize> =
+        (0..b.len().saturating_sub(7)).filter(|&i| b[i..i + 7].eq_ignore_ascii_case(b"CREATE ")).collect();
+    if starts.is_empty() {
+        return damage(r, b);
+    }
+    for _ in 0..1 + r.below(2) {
+        let at = starts[r.below(starts.len())] + 7 + r.below(200);
+        let from = starts[r.below(starts.len())] + r.below(200);
+        let n = 1 + r.below(3);
+        if at.max(from) + n >= b.len() || !b[at..at + n].iter().all(|c| (b' '..127).contains(c)) {
+            continue;
+        }
+        if r.below(2) == 0 {
+            let with = b" (),.;'\"=<>*+-01aeinot_\0/";
+            b[at] = with[r.below(with.len())];
+        } else {
+            b.copy_within(from..from + n, at);
+        }
+    }
+}
+
 /// SQLite's own verdict. `Err` when it cannot even read the schema.
 /// Opened for writing because SQLite ignores CHECK constraints in read-only databases.
 pub fn sqlite_verdict(p: &Path) -> Result<Vec<String>, String> {
@@ -61,24 +105,78 @@ pub fn sqlite_verdict(p: &Path) -> Result<Vec<String>, String> {
 
 pub fn schemas() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("plain", "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a); CREATE INDEX i2 ON t(b, c DESC); CREATE INDEX i3 ON t(d);"),
-        ("utf16le", "PRAGMA encoding='UTF-16le'; CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a COLLATE NOCASE); CREATE INDEX i2 ON t(a COLLATE rtrim, b); CREATE INDEX i3 ON t(a) WHERE a > 'm';"),
-        ("utf16be", "PRAGMA encoding='UTF-16be'; CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a); CREATE INDEX i2 ON t(a COLLATE NOCASE DESC, d);"),
-        ("autovacuum", "PRAGMA auto_vacuum=FULL; CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a); CREATE INDEX i2 ON t(d);"),
-        ("incremental", "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(b);"),
-        ("tiny_pages", "PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a, d); CREATE INDEX i2 ON t(c);"),
-        ("huge_pages", "PRAGMA page_size=65536; CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a, d);"),
-        ("without_rowid", "CREATE TABLE t(id INTEGER, a TEXT COLLATE NOCASE, b INT, c REAL, d, PRIMARY KEY(a DESC, id)) WITHOUT ROWID; CREATE INDEX i1 ON t(b); CREATE INDEX i2 ON t(a, c); CREATE INDEX i3 ON t(a COLLATE BINARY, d DESC); CREATE UNIQUE INDEX i4 ON t(id);"),
-        ("without_rowid_int", "CREATE TABLE t(a TEXT, id INTEGER PRIMARY KEY DESC, b INT, c REAL, d, UNIQUE(b, id)) WITHOUT ROWID; CREATE INDEX i1 ON t(d);"),
-        ("autoindex", "CREATE TABLE t(id INT PRIMARY KEY, a TEXT, b INT, c REAL, d, UNIQUE(a, id), UNIQUE(id COLLATE NOCASE), UNIQUE(d, c, b, id));"),
-        ("partial", "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a) WHERE b IS NOT NULL; CREATE INDEX i2 ON t(b) WHERE b > 100 AND a <> 'x'; CREATE UNIQUE INDEX i3 ON t(id) WHERE d IS NULL OR c < 0.5; CREATE INDEX i4 ON t(c) WHERE b IN (1, 2, 3) OR NOT b BETWEEN 5 AND 500; CREATE INDEX i5 ON t(a) WHERE length(a) > 4; CREATE INDEX i6 ON t(d) WHERE c >= 3 AND b;"),
-        ("expression", "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE, b INT, c REAL, d); CREATE INDEX i1 ON t(lower(a), b); CREATE INDEX i2 ON t(b + 1); CREATE INDEX i3 ON t(a || 'x', c) WHERE b % 2; CREATE UNIQUE INDEX i4 ON t(abs(id));"),
-        ("generated", "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, v AS (upper(a)), b INT, s TEXT AS (a || b) STORED, c REAL, d, w INT AS (b * 2) VIRTUAL NOT NULL ON CONFLICT IGNORE); CREATE INDEX i1 ON t(s); CREATE INDEX i2 ON t(v); CREATE INDEX i3 ON t(d, c, w);"),
-        ("strict", "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d ANY, e BLOB) STRICT; CREATE INDEX i1 ON t(c); CREATE INDEX i2 ON t(d);"),
-        ("constraints", "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT CHECK(a IS NULL OR a <> 'forbidden'), b INT CHECK (b < 100000), c REAL, d, CONSTRAINT q CHECK (length(a) < 100000 OR a IS NULL)); CREATE INDEX i1 ON t(b, a);"),
-        ("legacy_desc", "PRAGMA legacy_file_format=1; CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a DESC); CREATE INDEX i2 ON t(b DESC, d);"),
-        ("fts", "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a); CREATE VIRTUAL TABLE f USING fts5(x, y); INSERT INTO f VALUES('hello world', 'some text'), ('more', 'words'); CREATE VIEW vw AS SELECT a FROM t; CREATE TRIGGER tr AFTER INSERT ON t WHEN new.b = -12345 BEGIN DELETE FROM t WHERE id = 1; END;"),
-        ("odd_names", "CREATE TABLE \"we ird, (t\"\"\"([a,b] TEXT, `c)` INT, 'q' REAL, id INTEGER PRIMARY KEY); CREATE INDEX \"x y\" ON \"we ird, (t\"\"\"([a,b], `c)` DESC); INSERT INTO \"we ird, (t\"\"\" VALUES('a', 1, 2.0, 1), ('b', NULL, 3.5, 2); CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d) -- a comment\n;"),
+        (
+            "plain",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a); CREATE INDEX i2 ON t(b, c DESC); CREATE INDEX i3 ON t(d);",
+        ),
+        (
+            "utf16le",
+            "PRAGMA encoding='UTF-16le'; CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a COLLATE NOCASE); CREATE INDEX i2 ON t(a COLLATE rtrim, b); CREATE INDEX i3 ON t(a) WHERE a > 'm';",
+        ),
+        (
+            "utf16be",
+            "PRAGMA encoding='UTF-16be'; CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a); CREATE INDEX i2 ON t(a COLLATE NOCASE DESC, d);",
+        ),
+        (
+            "autovacuum",
+            "PRAGMA auto_vacuum=FULL; CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a); CREATE INDEX i2 ON t(d);",
+        ),
+        (
+            "incremental",
+            "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(b);",
+        ),
+        (
+            "tiny_pages",
+            "PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a, d); CREATE INDEX i2 ON t(c);",
+        ),
+        (
+            "huge_pages",
+            "PRAGMA page_size=65536; CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a, d);",
+        ),
+        (
+            "without_rowid",
+            "CREATE TABLE t(id INTEGER, a TEXT COLLATE NOCASE, b INT, c REAL, d, PRIMARY KEY(a DESC, id)) WITHOUT ROWID; CREATE INDEX i1 ON t(b); CREATE INDEX i2 ON t(a, c); CREATE INDEX i3 ON t(a COLLATE BINARY, d DESC); CREATE UNIQUE INDEX i4 ON t(id);",
+        ),
+        (
+            "without_rowid_int",
+            "CREATE TABLE t(a TEXT, id INTEGER PRIMARY KEY DESC, b INT, c REAL, d, UNIQUE(b, id)) WITHOUT ROWID; CREATE INDEX i1 ON t(d);",
+        ),
+        (
+            "autoindex",
+            "CREATE TABLE t(id INT PRIMARY KEY, a TEXT, b INT, c REAL, d, UNIQUE(a, id), UNIQUE(id COLLATE NOCASE), UNIQUE(d, c, b, id));",
+        ),
+        (
+            "partial",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a) WHERE b IS NOT NULL; CREATE INDEX i2 ON t(b) WHERE b > 100 AND a <> 'x'; CREATE UNIQUE INDEX i3 ON t(id) WHERE d IS NULL OR c < 0.5; CREATE INDEX i4 ON t(c) WHERE b IN (1, 2, 3) OR NOT b BETWEEN 5 AND 500; CREATE INDEX i5 ON t(a) WHERE length(a) > 4; CREATE INDEX i6 ON t(d) WHERE c >= 3 AND b;",
+        ),
+        (
+            "expression",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE, b INT, c REAL, d); CREATE INDEX i1 ON t(lower(a), b); CREATE INDEX i2 ON t(b + 1); CREATE INDEX i3 ON t(a || 'x', c) WHERE b % 2; CREATE UNIQUE INDEX i4 ON t(abs(id));",
+        ),
+        (
+            "generated",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, v AS (upper(a)), b INT, s TEXT AS (a || b) STORED, c REAL, d, w INT AS (b * 2) VIRTUAL NOT NULL ON CONFLICT IGNORE); CREATE INDEX i1 ON t(s); CREATE INDEX i2 ON t(v); CREATE INDEX i3 ON t(d, c, w);",
+        ),
+        (
+            "strict",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d ANY, e BLOB) STRICT; CREATE INDEX i1 ON t(c); CREATE INDEX i2 ON t(d);",
+        ),
+        (
+            "constraints",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT CHECK(a IS NULL OR a <> 'forbidden'), b INT CHECK (b < 100000), c REAL, d, CONSTRAINT q CHECK (length(a) < 100000 OR a IS NULL)); CREATE INDEX i1 ON t(b, a);",
+        ),
+        (
+            "legacy_desc",
+            "PRAGMA legacy_file_format=1; CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a DESC); CREATE INDEX i2 ON t(b DESC, d);",
+        ),
+        (
+            "fts",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d); CREATE INDEX i1 ON t(a); CREATE VIRTUAL TABLE f USING fts5(x, y); INSERT INTO f VALUES('hello world', 'some text'), ('more', 'words'); CREATE VIEW vw AS SELECT a FROM t; CREATE TRIGGER tr AFTER INSERT ON t WHEN new.b = -12345 BEGIN DELETE FROM t WHERE id = 1; END;",
+        ),
+        (
+            "odd_names",
+            "CREATE TABLE \"we ird, (t\"\"\"([a,b] TEXT, `c)` INT, 'q' REAL, id INTEGER PRIMARY KEY); CREATE INDEX \"x y\" ON \"we ird, (t\"\"\"([a,b], `c)` DESC); INSERT INTO \"we ird, (t\"\"\" VALUES('a', 1, 2.0, 1), ('b', NULL, 3.5, 2); CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c REAL, d) -- a comment\n;",
+        ),
     ]
 }
 
@@ -127,11 +225,17 @@ pub fn fill(c: &Connection, seed: u64, rows: usize, strict: bool) {
             1 => Real(r.below(20) as f64),
             _ => Real(r.bits() as f64 / 1e15),
         };
-        let _ = c.execute("INSERT OR IGNORE INTO t(id, a, b, c, d) VALUES(?,?,?,?,?)", rusqlite::params![id, a, b, real, value(&mut r)]);
+        let _ = c.execute(
+            "INSERT OR IGNORE INTO t(id, a, b, c, d) VALUES(?,?,?,?,?)",
+            rusqlite::params![id, a, b, real, value(&mut r)],
+        );
         if i % 5 == 4 {
             let k = r.below(rows * 4) as i64;
             let _ = c.execute("DELETE FROM t WHERE id BETWEEN ? AND ? + 3", [k, k]);
-            let _ = c.execute("UPDATE OR IGNORE t SET a = ?, d = ? WHERE id > ? AND id < ? + 9", rusqlite::params![Text(text(&mut r)), value(&mut r), k, k]);
+            let _ = c.execute(
+                "UPDATE OR IGNORE t SET a = ?, d = ? WHERE id > ? AND id < ? + 9",
+                rusqlite::params![Text(text(&mut r)), value(&mut r), k, k],
+            );
         }
     }
     c.execute_batch("COMMIT").unwrap();

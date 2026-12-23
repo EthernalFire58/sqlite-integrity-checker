@@ -6,18 +6,80 @@ use rusqlite::Connection;
 use rusqlite::types::Value;
 use sqlite_parcheck::check_file;
 
-const TYPES: [&str; 26] = [
-    "", "INT", "INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC", "VARCHAR(10)", "DOUBLE PRECISION", "BOOLEAN", "DATETIME",
-    "FLOATING POINT", "CHARINT", "STRING", "DECIMAL(10,5)", "\"BIG INT\"", "UNSIGNED BIG INT", "NVARCHAR(100)", "CLOB",
-    "BLOBTEXT", "FLOAT", "integer", "Date", "TINYINT(1)", "ANY", "'quoted type'",
+const TYPES: [&str; 32] = [
+    "",
+    "INT",
+    "INTEGER",
+    "TEXT",
+    "REAL",
+    "BLOB",
+    "NUMERIC",
+    "VARCHAR(10)",
+    "DOUBLE PRECISION",
+    "BOOLEAN",
+    "DATETIME",
+    "FLOATING POINT",
+    "CHARINT",
+    "'12' TEXT",
+    "\"INT\" TEXT",
+    "X /* CHAR */ Y",
+    "[REAL](5)",
+    "VAR/**/CHAR(-1, +2)",
+    "TEXT -- INT\n",
+    "STRING",
+    "DECIMAL(10,5)",
+    "\"BIG INT\"",
+    "UNSIGNED BIG INT",
+    "NVARCHAR(100)",
+    "CLOB",
+    "BLOBTEXT",
+    "FLOAT",
+    "integer",
+    "Date",
+    "TINYINT(1)",
+    "ANY",
+    "'quoted type'",
 ];
 const NAMES: [&str; 14] = [
-    "a", "b", "c", "\"d e\"", "[f,g]", "`h``i`", "\"j\"\"k\"", "Ünal", "_l", "\"select\"", "key", "m1", "\"(\"", "'n'",
+    "a",
+    "b",
+    "c",
+    "\"d e\"",
+    "[f,g]",
+    "`h``i`",
+    "\"j\"\"k\"",
+    "Ünal",
+    "_l",
+    "\"select\"",
+    "key",
+    "m1",
+    "\"(\"",
+    "'n'",
 ];
 const COLLS: [&str; 5] = ["BINARY", "NOCASE", "RTRIM", "nocase", "\"RTRIM\""];
 const DEFAULTS: [&str; 22] = [
-    "0", "1", "-1", "+5", "1.0", "1.5", "-0.0", "1e3", "'text'", "'12'", "' 12.50 '", "'1e2'", "''", "NULL", "x'00ff'",
-    "TRUE", "false", "bareword", "\"dq\"", "(1+2)", "0x1F", "CURRENT_TIMESTAMP",
+    "0",
+    "1",
+    "-1",
+    "+5",
+    "1.0",
+    "1.5",
+    "-0.0",
+    "1e3",
+    "'text'",
+    "'12'",
+    "' 12.50 '",
+    "'1e2'",
+    "''",
+    "NULL",
+    "x'00ff'",
+    "TRUE",
+    "false",
+    "bareword",
+    "\"dq\"",
+    "(1+2)",
+    "0x1F",
+    "CURRENT_TIMESTAMP",
 ];
 
 fn pick<'a>(r: &mut Rng, v: &[&'a str]) -> &'a str {
@@ -66,7 +128,8 @@ fn key(r: &mut Rng, cols: &[&str], exprs: bool) -> String {
     let n = 1 + r.below(3);
     (0..n)
         .map(|_| {
-            let mut s = if exprs && one_in(r, 7) { format!("({})", expr(r, cols, 1)) } else { pick(r, cols).to_string() };
+            let mut s =
+                if exprs && one_in(r, 7) { format!("({})", expr(r, cols, 1)) } else { pick(r, cols).to_string() };
             if one_in(r, 4) {
                 s += &format!(" COLLATE {}", pick(r, &COLLS));
             }
@@ -99,7 +162,12 @@ fn table_sql(r: &mut Rng, name: &str, cols: &[&str]) -> String {
                 4 => format!(" COLLATE {}", pick(r, &COLLS)),
                 5 => format!(" CHECK ({})", expr(r, cols, 1)),
                 6 => " REFERENCES p(q) ON DELETE SET NULL ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED".into(),
-                7 if i > 0 => format!("{} AS ({}){}", pick(r, &["", " GENERATED ALWAYS"]), expr(r, &cols[..i], 1), pick(r, &["", " STORED", " VIRTUAL"])),
+                7 if i > 0 => format!(
+                    "{} AS ({}){}",
+                    pick(r, &["", " GENERATED ALWAYS"]),
+                    expr(r, &cols[..i], 1),
+                    pick(r, &["", " STORED", " VIRTUAL"])
+                ),
                 _ => " NULL".into(),
             };
             s += &more;
@@ -129,7 +197,8 @@ fn table_sql(r: &mut Rng, name: &str, cols: &[&str]) -> String {
 }
 
 fn random_value(r: &mut Rng) -> Value {
-    const TEXTS: [&str; 16] = ["", "a", "A", "abc", "ABC", "abc ", "b", "12", " 7 ", "1e2", "0x1F", "-5", "é", "zz", "1.50", "Abc  "];
+    const TEXTS: [&str; 16] =
+        ["", "a", "A", "abc", "ABC", "abc ", "b", "12", " 7 ", "1e2", "0x1F", "-5", "é", "zz", "1.50", "Abc  "];
     match r.below(12) {
         0 | 1 => Value::Null,
         2 => Value::Real(r.below(40) as f64 / 4.0),
@@ -180,7 +249,11 @@ fn random_db(r: &mut Rng, t: &Temp) -> Vec<String> {
                 n += 1;
                 let filter = if one_in(r, 3) { format!(" WHERE {}", expr(r, cols, 1 + n % 2)) } else { String::new() };
                 let unique = pick(r, &["", "", "", "UNIQUE "]);
-                run(format!("CREATE {unique}INDEX {}{n}\" ON {name}({}){filter}", pick(r, &["\"i", "\"on ", "\"i ("]), key(r, cols, true)));
+                run(format!(
+                    "CREATE {unique}INDEX {}{n}\" ON {name}({}){filter}",
+                    pick(r, &["\"i", "\"on ", "\"i ("]),
+                    key(r, cols, true)
+                ));
             }
             let quoted: Vec<String> = cols.iter().map(|c| c.to_string()).collect();
             let _ = c.execute_batch("BEGIN");
@@ -189,12 +262,19 @@ fn random_db(r: &mut Rng, t: &Temp) -> Vec<String> {
                 let marks = vec!["?"; k].join(",");
                 let vals: Vec<Value> = (0..k).map(|_| random_value(r)).collect();
                 let _ = c.execute(
-                    &format!("INSERT OR {} INTO {name}({}) VALUES({marks})", pick(r, &["IGNORE", "REPLACE"]), quoted[..k].join(",")),
+                    &format!(
+                        "INSERT OR {} INTO {name}({}) VALUES({marks})",
+                        pick(r, &["IGNORE", "REPLACE"]),
+                        quoted[..k].join(",")
+                    ),
                     rusqlite::params_from_iter(vals),
                 );
                 if one_in(r, 4) {
                     let (a, b) = (pick(r, cols), pick(r, cols));
-                    let _ = c.execute(&format!("UPDATE OR {} {name} SET {a} = ? WHERE {b} < ?", pick(r, &["IGNORE", "REPLACE"])), [random_value(r), random_value(r)]);
+                    let _ = c.execute(
+                        &format!("UPDATE OR {} {name} SET {a} = ? WHERE {b} < ?", pick(r, &["IGNORE", "REPLACE"])),
+                        [random_value(r), random_value(r)],
+                    );
                 }
                 if one_in(r, 12) {
                     let _ = c.execute(&format!("DELETE FROM {name} WHERE {} = ?", pick(r, cols)), [random_value(r)]);
@@ -242,7 +322,7 @@ fn random_db(r: &mut Rng, t: &Temp) -> Vec<String> {
 }
 
 fn rounds(shard: u64) {
-    let (mut tables, mut indexes, mut clean, mut caught) = (0, 0, 0, 0);
+    let (mut tables, mut indexes, mut clean, mut unsure, mut caught) = (0, 0, 0, 0, 0);
     let mut problems = vec![];
     for i in 0..env("SCHEMA_ROUNDS", 150) {
         let mut r = Rng((shard + 100 * env("FUZZ_SEED", 0)) << 32 | i);
@@ -255,12 +335,13 @@ fn rounds(shard: u64) {
         indexes += o.stats.indexes;
         if theirs == Ok(vec![]) {
             clean += 1;
-            if o.error_count > 0 || o.incomplete {
+            unsure += u32::from(o.incomplete);
+            if o.error_count > 0 {
                 let shown: Vec<_> = o.errors.iter().take(3).chain(&o.notes).collect();
                 problems.push(format!("FALSE ALARM shard {shard} round {i}: {shown:#?}\n{}", log.join(";\n")));
                 continue;
             }
-        } else if o.error_count == 0 && o.notes.is_empty() {
+        } else if o.error_count == 0 && !o.incomplete {
             problems.push(format!("MISSED shard {shard} round {i}: {theirs:?}\n{}", log.join(";\n")));
             continue;
         }
@@ -273,16 +354,23 @@ fn rounds(shard: u64) {
         let ours = check_file(&t.0);
         if sqlite_verdict(&t.0) != Ok(vec![]) {
             caught += 1;
-            if ours.is_ok_and(|o| o.error_count == 0 && !o.incomplete && o.notes.is_empty()) {
-                problems.push(format!("MISSED DAMAGE shard {shard} round {i}: {:?}\n{}", sqlite_verdict(&t.0), log.join(";\n")));
+            if ours.is_ok_and(|o| o.error_count == 0 && !o.incomplete) {
+                problems.push(format!(
+                    "MISSED DAMAGE shard {shard} round {i}: {:?}\n{}",
+                    sqlite_verdict(&t.0),
+                    log.join(";\n")
+                ));
             }
         }
     }
-    println!("shard {shard}: {clean} sound databases, {tables} tables, {indexes} indexes, {caught} damaged");
+    println!(
+        "shard {shard}: {clean} sound databases ({unsure} not entirely verified), {tables} tables, {indexes} indexes, {caught} damaged"
+    );
     let n = problems.len();
     problems.truncate(4);
     assert!(n == 0, "{n} problems\n{}", problems.join("\n\n"));
     assert!(clean > 0 && caught > 0);
+    assert!(unsure * 4 < clean, "too much is left unverified");
 }
 
 fn env(name: &str, default: u64) -> u64 {

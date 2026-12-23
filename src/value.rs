@@ -53,6 +53,16 @@ impl Val<'_> {
         }
     }
 
+    pub fn borrow(&self) -> Val<'_> {
+        match self {
+            Val::Null => Val::Null,
+            Val::Int(i) => Val::Int(*i),
+            Val::Real(r) => Val::Real(*r),
+            Val::Text(t) => Val::Text(Cow::Borrowed(t)),
+            Val::Blob(t) => Val::Blob(Cow::Borrowed(t)),
+        }
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, Val::Null)
     }

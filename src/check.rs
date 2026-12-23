@@ -5,11 +5,12 @@
 //! differ are further passes made, to find out which rows are affected.
 
 use crate::btree::{Kind, Order, Tree, Visit, Walk};
+use crate::expr::{self, Affinity, Expr, Unsure, apply_affinity};
 use crate::hash::Hash;
 use crate::pager::{Db, PtrKind};
+use crate::query;
 use crate::report::Report;
-use crate::schema::{Constraint, Default as ColDefault, Filter, Generated, Index, KeyPart, Table, virtual_table};
-use crate::sql::Affinity;
+use crate::schema::{Constraint, Default as ColDefault, Generated, Index, Key, KeyPart, Table, virtual_table};
 use crate::value::{Coll, Encoding, Val, be32, text_to_number};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -35,30 +36,79 @@ impl Sum {
 }
 
 /// Where the value of an index field comes from.
-#[derive(Clone, Copy, PartialEq, Debug)]
 enum Src {
+    /// A stored column.
     Col(usize),
     Rowid,
-    /// An expression or virtual column, which is not computed here.
+    /// Computed, which may fail for some rows.
+    Computed(Expr),
+    /// Never computed here.
     Opaque,
 }
 
+/// The hash of a whole index entry, and of just its stored columns.
+#[derive(Clone, Copy)]
+struct Hashes {
+    full: u64,
+    stored: u64,
+}
+
+/// Sums of the two hashes.
+#[derive(Clone, Copy, Default)]
+struct Sums {
+    full: Sum,
+    stored: Sum,
+}
+
+impl Sums {
+    fn add(&mut self, h: Hashes) {
+        self.full.add(h.full);
+        self.stored.add(h.stored);
+    }
+    fn merge(&mut self, o: Sums) {
+        self.full.merge(o.full);
+        self.stored.merge(o.stored);
+    }
+}
+
+fn icu(report: &Report, name: &str) {
+    report.note(format!(
+        "{name}: errors about lower(), upper() or LIKE can also mean that a program with its own version of them \
+         (ICU) wrote this file; SQLite itself reports them too"
+    ));
+}
+
+/// Everything needed to compare an index with its table.
 struct Plan {
     name: String,
     root: u32,
     order: Order,
     src: Vec<Src>,
-    filter: Filter,
-    /// Set when some row could not be evaluated with certainty.
+    /// Whether any source is computed.
+    computed: bool,
+    filter: Option<Expr>,
+    /// Set when a computed value was uncertain, so that only stored columns can be compared.
+    partial: AtomicBool,
+    /// Set when it was uncertain whether some row belongs in the index.
     unsure: AtomicBool,
-    /// Hashes of the entries, when the filter is not understood.
-    entries: HashSet<u64>,
+    /// Set when a stored column has an unknown default.
+    lost: AtomicBool,
+    /// Hashes of the entries, for deciding about uncertain rows.
+    entries: Option<HashSet<u64>>,
 }
 
 impl Plan {
+    fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        let keys = self.src.iter().filter_map(|s| if let Src::Computed(e) = s { Some(e) } else { None });
+        self.filter.iter().chain(keys)
+    }
+
     fn new(name: &str, root: u32, t: &Table, ix: Index, automatic: bool) -> Plan {
-        let src = |k: &KeyPart| match k.col {
-            Some(c) if t.cols[c].stored.is_some() || t.rowid_alias == Some(c) => Src::Col(c),
+        let col_ok = |c: usize| t.cols[c].certain;
+        let src = |k: &KeyPart| match &k.key {
+            Key::Col(c) if t.cols[*c].expr.is_none() => Src::Col(*c),
+            Key::Col(c) if col_ok(*c) => Src::Computed(Expr::Col(*c)),
+            Key::Expr(e) if e.is_certain(&col_ok) => Src::Computed(e.clone()),
             _ => Src::Opaque,
         };
         let mut parts: Vec<_> = ix.key.iter().map(|k| (k.coll.clone(), k.desc)).collect();
@@ -66,7 +116,7 @@ impl Plan {
         match t.primary().filter(|_| t.without_rowid) {
             Some(pk) => {
                 for k in &pk.key {
-                    if !ix.key.iter().any(|o| o.col == k.col && o.coll == k.coll) {
+                    if !ix.key.iter().any(|o| o.same(k)) {
                         srcs.push(src(k));
                         // Automatic indexes ignore DESC here: SQLite ticket bba7b69f9849b5bf.
                         parts.push((k.coll.clone(), k.desc && !automatic));
@@ -82,48 +132,70 @@ impl Plan {
             name: name.to_string(),
             root,
             order: Order { unique: ix.unique.then_some(ix.key.len()), fields: Some(parts.len()), parts },
+            computed: srcs.iter().any(|s| matches!(s, Src::Computed(_))),
+            partial: AtomicBool::new(srcs.iter().any(|s| matches!(s, Src::Opaque))),
             src: srcs,
             filter: ix.filter,
             unsure: AtomicBool::new(false),
-            entries: HashSet::new(),
+            lost: AtomicBool::new(false),
+            entries: None,
         }
     }
 
-    fn hash_entry(&self, rec: &[Val]) -> u64 {
-        let mut h = Hash::new();
-        for (s, v) in self.src.iter().zip(rec) {
-            if *s != Src::Opaque {
-                v.hash_into(&mut h);
+    fn hashes<'v>(&'v self, value: impl Fn(usize, &'v Src) -> Option<Val<'v>>) -> Hashes {
+        let mut full = Hash::new();
+        let mut stored = Hash::new();
+        for (i, s) in self.src.iter().enumerate() {
+            let Some(v) = value(i, s) else { continue };
+            match s {
+                Src::Opaque => {}
+                Src::Computed(_) => v.hash_into(&mut full),
+                _ => {
+                    v.hash_into(&mut full);
+                    if self.computed {
+                        v.hash_into(&mut stored);
+                    }
+                }
             }
         }
-        h.finish()
+        let full = full.finish();
+        Hashes { full, stored: if self.computed { stored.finish() } else { full } }
+    }
+
+    fn hash_entry(&self, rec: &[Val]) -> Hashes {
+        self.hashes(|i, _| rec.get(i).map(Val::borrow))
     }
 
     /// The hash of the entry this row should have, or `None` if it should have none.
-    fn hash_row(&self, row: &Row) -> Option<u64> {
-        let unsure = || {
-            self.unsure.store(true, Relaxed);
+    fn hash_row(&self, row: &Row) -> Option<Hashes> {
+        let wanted = match &self.filter {
+            None => Ok(Some(true)),
+            Some(f) => f.test(row, row.enc),
+        };
+        if matches!(wanted, Ok(None | Some(false))) {
+            return None;
+        }
+        let flag = |f: &AtomicBool| {
+            f.store(true, Relaxed);
             None
         };
-        if let Filter::Where(p) = &self.filter {
-            match p.eval(&|c| row.get(c), row.enc) {
-                Ok(Some(true)) => {}
-                Ok(_) => return None,
-                Err(_) => return unsure(),
-            }
+        let h = self.hashes(|_, s| match s {
+            Src::Col(c) => row.get(*c).map(Val::borrow).or_else(|| flag(&self.lost)),
+            Src::Rowid => Some(row.rowid.borrow()),
+            Src::Computed(e) => e.eval(row, row.enc).ok().or_else(|| flag(&self.partial)),
+            Src::Opaque => None,
+        });
+        if wanted.is_err() {
+            self.unsure.store(true, Relaxed);
+            // Trust the index: the row belongs there if it is there.
+            return self.entries.as_ref()?.contains(&h.stored).then_some(h);
         }
-        let mut h = Hash::new();
-        for s in &self.src {
-            match s {
-                Src::Col(c) => match row.get(*c) {
-                    Some(v) => v.hash_into(&mut h),
-                    None => return unsure(),
-                },
-                Src::Rowid => row.rowid.hash_into(&mut h),
-                Src::Opaque => {}
-            }
-        }
-        Some(h.finish())
+        Some(h)
+    }
+
+    /// The hash, or sum, to compare after everything was read.
+    fn pick<T>(&self, full: T, stored: T) -> T {
+        if self.partial.load(Relaxed) { stored } else { full }
     }
 }
 
@@ -149,15 +221,38 @@ impl Row<'_> {
         }
     }
 
+    /// The value of a virtual column too.
+    fn value(&self, c: usize) -> Result<Val<'_>, Unsure> {
+        let col = &self.table.cols[c];
+        let v = match &col.expr {
+            Some(e) => apply_affinity(e.eval(self, self.enc)?, col.affinity, self.enc)?,
+            None => self.get(c).ok_or(Unsure)?.borrow(),
+        };
+        Ok(match v {
+            // Stored as an integer to save space.
+            Val::Int(i) if col.affinity == Affinity::Real => Val::Real(i as f64),
+            v => v,
+        })
+    }
+
     fn label(&self) -> String {
         match self.table.primary().filter(|_| self.table.without_rowid) {
             Some(pk) => {
-                let show = |k: &KeyPart| self.get(k.col?).map(|v| v.display(self.enc));
+                let show = |k: &KeyPart| self.get(k.col()?).map(|v| v.display(self.enc));
                 let v: Vec<_> = pk.key.iter().map(|k| show(k).unwrap_or_default()).collect();
                 format!("row ({})", v.join(", "))
             }
             None => format!("row {}", self.rowid.display(self.enc)),
         }
+    }
+}
+
+impl expr::Row for Row<'_> {
+    fn col(&self, c: usize) -> Result<Val<'_>, Unsure> {
+        self.value(c)
+    }
+    fn rowid(&self) -> Val<'_> {
+        self.rowid.borrow()
     }
 }
 
@@ -167,7 +262,10 @@ struct TableVisit<'a> {
     report: &'a Report,
     enc: Encoding,
     typed: Vec<usize>,
+    /// Virtual columns with restrictions on their values.
+    virtuals: Vec<usize>,
     unsure_check: AtomicBool,
+    unsure_virtual: AtomicBool,
 }
 
 impl TableVisit<'_> {
@@ -194,7 +292,8 @@ impl TableVisit<'_> {
             Val::Int(_) | Val::Real(_) if c.affinity == Affinity::Text => Some("NUMERIC value".into()),
             Val::Text(t) if c.affinity.is_numeric() && self.has_nul(t) => {
                 // SQLite versions disagree about whether such text counts as a number.
-                self.report.note(format!("{}.{}: text with NUL characters was not verified", self.table.name, c.name));
+                self.report
+                    .unverified(format!("{}.{}: text with NUL characters was not verified", self.table.name, c.name));
                 None
             }
             Val::Text(t) if c.affinity.is_numeric() && text_to_number(&self.enc.decode(t)).is_some() => {
@@ -206,55 +305,92 @@ impl TableVisit<'_> {
 }
 
 impl Visit for TableVisit<'_> {
-    type Acc = Vec<Sum>;
+    type Acc = Vec<Sums>;
 
-    fn start(&self) -> Vec<Sum> {
-        vec![Sum::default(); self.plans.len()]
+    fn start(&self) -> Vec<Sums> {
+        vec![Sums::default(); self.plans.len()]
     }
 
-    fn row(&self, acc: &mut Vec<Sum>, rowid: i64, rec: &[Val]) {
+    fn row(&self, acc: &mut Vec<Sums>, rowid: i64, rec: &[Val]) {
         let row = Row { table: self.table, rowid: Val::Int(rowid), rec, enc: self.enc };
+        let fail = |c: usize, e: Option<String>| {
+            if let Some(e) = e {
+                self.report
+                    .error(|| format!("{e} in {}.{} ({})", self.table.name, self.table.cols[c].name, row.label()));
+            }
+        };
         for &c in &self.typed {
-            if let Some(e) = row.get(c).and_then(|v| self.value_error(c, v)) {
-                self.report.error(|| format!("{e} in {}.{} ({})", self.table.name, self.table.cols[c].name, row.label()));
+            fail(c, row.get(c).and_then(|v| self.value_error(c, v)));
+        }
+        for &c in &self.virtuals {
+            match row.value(c) {
+                Ok(v) => fail(c, self.value_error(c, &v)),
+                Err(Unsure) => self.unsure_virtual.store(true, Relaxed),
             }
         }
-        for p in self.table.checks.iter().flatten() {
-            match p.eval(&|c| row.get(c), self.enc) {
+        for p in &self.table.checks {
+            match p.test(&row, self.enc) {
                 Ok(Some(false)) => {
                     self.report.error(|| format!("CHECK constraint failed in {} ({})", self.table.name, row.label()));
+                    if p.folds_case() {
+                        icu(self.report, &self.table.name);
+                    }
                 }
                 Ok(_) => {}
-                Err(_) => self.unsure_check.store(true, Relaxed),
+                Err(Unsure) => self.unsure_check.store(true, Relaxed),
             }
         }
         for (sum, p) in acc.iter_mut().zip(self.plans) {
-            if let Some(h) = p.hash_row(&row)
-                && (!matches!(p.filter, Filter::Unsupported) || p.entries.contains(&h))
-            {
+            if let Some(h) = p.hash_row(&row) {
                 sum.add(h);
             }
         }
     }
 
-    fn merge(&self, into: &mut Vec<Sum>, from: Vec<Sum>) {
+    fn merge(&self, into: &mut Vec<Sums>, from: Vec<Sums>) {
         into.iter_mut().zip(from).for_each(|(a, b)| a.merge(b));
     }
 }
 
-struct IndexVisit<'a>(&'a Plan);
+/// Repeats the count for one index once its entries are known.
+struct Recount<'a> {
+    table: &'a Table,
+    plan: &'a Plan,
+    enc: Encoding,
+}
+
+impl Visit for Recount<'_> {
+    type Acc = Sums;
+    fn start(&self) -> Sums {
+        Sums::default()
+    }
+    fn row(&self, acc: &mut Sums, rowid: i64, rec: &[Val]) {
+        let row = Row { table: self.table, rowid: Val::Int(rowid), rec, enc: self.enc };
+        if let Some(h) = self.plan.hash_row(&row) {
+            acc.add(h);
+        }
+    }
+    fn merge(&self, into: &mut Sums, from: Sums) {
+        into.merge(from);
+    }
+}
+
+struct IndexVisit<'a> {
+    plan: &'a Plan,
+    collect: bool,
+}
 
 impl Visit for IndexVisit<'_> {
-    type Acc = (Sum, Vec<u64>);
+    type Acc = (Sums, Vec<u64>);
 
     fn start(&self) -> Self::Acc {
         Self::Acc::default()
     }
     fn row(&self, acc: &mut Self::Acc, _: i64, rec: &[Val]) {
-        let h = self.0.hash_entry(rec);
+        let h = self.plan.hash_entry(rec);
         acc.0.add(h);
-        if matches!(self.0.filter, Filter::Unsupported) {
-            acc.1.push(h);
+        if self.collect {
+            acc.1.push(h.stored);
         }
     }
     fn merge(&self, into: &mut Self::Acc, from: Self::Acc) {
@@ -297,7 +433,7 @@ impl Visit for Locate<'_> {
             Some(r) => self.plan.hash_row(r),
             None => Some(self.plan.hash_entry(rec)),
         };
-        let Some(h) = hash else { return };
+        let Some(h) = hash.map(|h| self.plan.pick(h.full, h.stored)) else { return };
         let bucket = &self.buckets[(h >> 46) as usize];
         if !self.collect {
             // Rows add, entries subtract: agreeing buckets end at zero.
@@ -319,6 +455,7 @@ impl Visit for Locate<'_> {
 }
 
 struct Object {
+    rowid: i64,
     kind: String,
     name: String,
     table: String,
@@ -340,10 +477,19 @@ impl Visit for SchemaVisit<'_> {
         };
         let root = match rec.get(3) {
             Some(Val::Int(i)) => *i,
-            _ => 0,
+            _ => {
+                self.0.error(|| format!("sqlite_schema: invalid root page in row {rowid}"));
+                0
+            }
         };
-        match (text(0), text(1), text(2)) {
-            (Some(kind), Some(name), Some(table)) => acc.push(Object { kind, name, table, root, sql: text(4) }),
+        let sql = match rec.get(4) {
+            None | Some(Val::Null) => Some(None),
+            _ => text(4).map(|s| Some(s).filter(|s| !s.is_empty())),
+        };
+        match (text(0), text(1), text(2), sql) {
+            (Some(kind), Some(name), Some(table), Some(sql)) => {
+                acc.push(Object { rowid, kind, name, table, root, sql })
+            }
             _ => self.0.error(|| format!("sqlite_schema: malformed row {rowid}")),
         }
     }
@@ -380,30 +526,72 @@ impl Checker<'_> {
     }
 
     fn run(&self) -> Stats {
+        if self.db.cut_short() {
+            self.report.note("the file ends in the middle of its last page; the rest was taken to be zeros".into());
+        }
         let schema = SchemaVisit(self.report, self.db.encoding);
         let objects = self.walk("sqlite_schema", 1, Kind::Rowid, &schema).acc;
         let lower = |s: &str| s.to_ascii_lowercase();
         let mut groups: HashMap<String, (Option<&Object>, Vec<&Object>)> = HashMap::new();
         let mut max_root = 1;
+        // The kind and position of whatever can be read from or have triggers.
+        let mut sources: HashMap<String, (&str, i64)> = HashMap::new();
+        let mut seen: HashSet<(bool, bool, String)> = HashSet::new();
         for o in &objects {
             max_root = max_root.max(o.root);
-            match o.kind.as_str() {
-                "table" if o.root == 0 => {
-                    match o.sql.as_deref().and_then(virtual_table) {
-                        Some(n) => {
-                            self.same(o, &n, &n);
-                            self.report.note(format!(
-                                "{}: virtual table; its shadow tables are checked, its own consistency is not",
-                                o.name
-                            ));
-                        }
-                        None => self.report.error(|| format!("{}: invalid schema entry", o.name)),
+            let text = o.sql.as_deref().unwrap_or_default();
+            let kind = if o.kind == "table" && o.root == 0 { "virtual table" } else { o.kind.as_str() };
+            if !seen.insert((kind == "index", kind == "trigger", lower(&o.name))) {
+                self.report.error(|| format!("{}: defined twice", o.name));
+            }
+            // Triggers have no pages either, but there SQLite accepts any that exists.
+            let highest = if kind == "trigger" { i64::from(self.db.pages) } else { 0 };
+            if matches!(kind, "view" | "trigger") && !(0..=highest).contains(&o.root) {
+                self.report.error(|| format!("{}: invalid root page {}", o.name, o.root));
+            }
+            match kind {
+                "virtual table" => match virtual_table(text) {
+                    Some(n) => {
+                        self.same(o, &n, &n);
+                        self.report.unverified(format!(
+                            "{0}: this virtual table was not checked, only the tables behind it; \
+                             SQLite can do it with PRAGMA integrity_check('{0}')",
+                            o.name
+                        ));
                     }
-                }
+                    None => self.report.error(|| format!("{}: invalid schema entry", o.name)),
+                },
                 "table" => groups.entry(lower(&o.name)).or_default().0 = Some(o),
                 "index" => groups.entry(lower(&o.table)).or_default().1.push(o),
-                "view" | "trigger" => {}
+                "view" => match query::view(text) {
+                    Some(n) => self.same(o, &n, &n),
+                    None => self.report.not_understood(&o.name),
+                },
+                "trigger" => {}
                 k => self.report.error(|| format!("{}: unknown schema object type '{k}'", o.name)),
+            }
+            if matches!(kind, "table" | "view" | "virtual table") {
+                sources.insert(lower(&o.name), (kind, o.rowid));
+            }
+        }
+        for o in objects.iter().filter(|o| o.kind == "trigger") {
+            let Some(t) = o.sql.as_deref().and_then(query::trigger) else {
+                self.report.not_understood(&o.name);
+                continue;
+            };
+            self.same(o, &t.name, &t.table);
+            let ok = match sources.get(&lower(&t.table)) {
+                Some(("table", at)) => !t.instead && !lower(&t.table).starts_with("sqlite_") && *at < o.rowid,
+                Some(("view", at)) => t.instead && *at < o.rowid,
+                _ => false,
+            };
+            if !ok {
+                self.report.error(|| format!("{}: trigger does not suit {}", o.name, t.table));
+            }
+        }
+        for o in objects.iter().filter(|o| o.kind == "index") {
+            if sources.get(&lower(&o.table)).is_some_and(|(_, at)| *at > o.rowid) {
+                self.report.error(|| format!("{}: defined before its table", o.name));
             }
         }
         let stats = Mutex::new(Stats::default());
@@ -459,7 +647,7 @@ impl Checker<'_> {
 
     fn table(&self, o: &Object, indexes: &[&Object]) -> u64 {
         let enc = self.db.encoding;
-        let desc_ok = self.db.field(44) >= 4;
+        let desc_ok = self.db.descending();
         let table = o.sql.as_deref().and_then(|s| Table::parse(s, enc, desc_ok));
         let Some(table) = table else {
             self.report.not_understood(&o.name);
@@ -482,7 +670,11 @@ impl Checker<'_> {
                     plans.extend(self.root(i).map(|r| Plan::new(&i.name, r, &table, def, i.sql.is_none())));
                 }
                 None => {
-                    self.report.not_understood(&i.name);
+                    if i.sql.is_some() {
+                        self.report.not_understood(&i.name);
+                    } else {
+                        self.report.error(|| format!("{}: index for no constraint of {}", i.name, table.name));
+                    }
                     self.structure(i);
                 }
             }
@@ -492,20 +684,34 @@ impl Checker<'_> {
                 self.report.error(|| format!("{}: automatic index {} is missing", table.name, n + 1));
             }
         }
-        for p in &plans {
-            if p.src.contains(&Src::Opaque) {
-                self.report.note(format!("{}: values of expressions or virtual columns were not verified", p.name));
-            }
-            for (c, _) in &p.order.parts {
-                if let Coll::Unknown(c) = c
-                    && c != "expression"
-                {
-                    self.report.note(format!("{}: order not verified, unknown collation {c}", p.name));
-                }
+        for f in &table.unknown_functions {
+            self.report.unknown_function(&table.name, f);
+        }
+        let pk = table.primary().filter(|_| table.without_rowid);
+        for c in table.cols.iter().map(|c| &c.coll).chain(pk.iter().flat_map(|c| &c.key).map(|k| &k.coll)) {
+            if let Coll::Unknown(c) = c {
+                self.report.unknown_collation(&table.name, c);
             }
         }
-        if table.checks.iter().any(Option::is_none) {
-            self.report.note(format!("{}: some CHECK constraints were not verified", table.name));
+        for c in table.checks.iter().chain(table.cols.iter().filter_map(|c| c.expr.as_ref())) {
+            if let Some(c) = c.unknown_collation() {
+                self.report.unknown_collation(&table.name, c);
+            }
+        }
+        for p in &plans {
+            for e in p.exprs() {
+                if let Some(f) = e.unknown_function() {
+                    self.report.unknown_function(&p.name, f);
+                }
+                if let Some(c) = e.unknown_collation() {
+                    self.report.unknown_collation(&p.name, c);
+                }
+            }
+            for (c, _) in &p.order.parts {
+                if let Coll::Unknown(c) = c {
+                    self.report.unknown_collation(&p.name, c);
+                }
+            }
         }
         let Some(root) = self.root(o) else {
             plans.par_iter().for_each(|p| {
@@ -514,71 +720,135 @@ impl Checker<'_> {
             return 0;
         };
 
-        // Indexes with a condition that is not understood must be read before the table.
-        let scan = |p: &Plan| self.walk(&p.name, p.root, Kind::Index(&p.order), &IndexVisit(p));
-        let early = |p: &&mut Plan| matches!(p.filter, Filter::Unsupported);
-        plans.iter_mut().filter(early).par_bridge().for_each(|p| {
-            // The structure is verified in the main scan; this one only collects.
-            let v = IndexVisit(p);
-            let w = Walk { db: self.db, name: &p.name, kind: Kind::Index(&p.order), report: &Report::default(), visit: &v, verify: false };
-            let entries = w.run(p.root).acc.1.into_iter().collect();
-            p.entries = entries;
-        });
+        // Conditions that cannot be computed need the entries of the index beforehand.
+        let col_ok = |c: usize| table.cols[c].certain;
+        let early = |p: &&mut Plan| p.filter.as_ref().is_some_and(|f| !f.is_certain(&col_ok));
+        plans.iter_mut().filter(early).par_bridge().for_each(|p| p.entries = Some(self.entries(p)));
 
         let typed = (0..table.cols.len())
             .filter(|&c| {
                 let col = &table.cols[c];
                 let has_type = if table.strict { col.strict_type != "ANY" } else { col.affinity != Affinity::Blob };
-                if col.generated == Generated::Virtual && (col.not_null || table.strict && has_type) {
-                    self.report.note(format!("{}.{}: values of this virtual column were not verified", table.name, col.name));
-                }
                 col.stored.is_some() && table.rowid_alias != Some(c) && (col.not_null || has_type)
             })
             .collect();
-        let visit = TableVisit { table: &table, plans: &plans, report: self.report, enc, typed, unsure_check: AtomicBool::new(false) };
+        let virtuals = (0..table.cols.len())
+            .filter(|&c| {
+                let col = &table.cols[c];
+                col.generated == Generated::Virtual && (col.not_null || table.strict && col.strict_type != "ANY")
+            })
+            .collect();
+        let visit = TableVisit {
+            table: &table,
+            plans: &plans,
+            report: self.report,
+            enc,
+            typed,
+            virtuals,
+            unsure_check: AtomicBool::new(false),
+            unsure_virtual: AtomicBool::new(false),
+        };
         let pk_order = table.primary().filter(|_| table.without_rowid).map(table_order);
         let table_kind = pk_order.as_ref().map_or(Kind::Rowid, Kind::Index);
         let (t, ix) = rayon::join(
             || self.walk(&table.name, root, table_kind, &visit),
-            || plans.par_iter().map(scan).collect::<Vec<_>>(),
+            || {
+                let scan = |p: &Plan| {
+                    self.walk(&p.name, p.root, Kind::Index(&p.order), &IndexVisit { plan: p, collect: false })
+                };
+                plans.par_iter().map(scan).collect::<Vec<_>>()
+            },
         );
         if visit.unsure_check.load(Relaxed) {
-            self.report.note(format!("{}: some CHECK constraints were not verified", table.name));
+            self.report.unverified(format!("{}: some CHECK constraints were not verified", table.name));
         }
-        for ((p, i), rows) in plans.iter().zip(&ix).zip(&t.acc) {
+        if visit.unsure_virtual.load(Relaxed) {
+            self.report.unverified(format!("{}: some values of virtual columns were not verified", table.name));
+        }
+        plans.par_iter_mut().zip(ix).zip(t.acc).for_each(|((p, i), mut rows)| {
             if !(t.ok && i.ok) {
-                continue;
+                return;
             }
-            let entries = i.acc.0;
-            if p.unsure.load(Relaxed) {
-                self.report.note(format!("{}: contents not compared with the table", p.name));
-            } else if matches!(p.filter, Filter::Unsupported) {
-                self.report.note(format!("{}: condition not understood, so missing entries would go unnoticed", p.name));
-                if rows.n != entries.n {
-                    let extra = entries.n.saturating_sub(rows.n);
-                    self.report.error(|| format!("{extra} entries in index {} do not match the table", p.name));
+            if p.unsure.load(Relaxed) && p.entries.is_none() {
+                p.entries = Some(self.entries(p));
+                let v = Recount { table: &table, plan: p, enc };
+                rows = Walk {
+                    db: self.db,
+                    name: "",
+                    kind: table_kind,
+                    report: &Report::default(),
+                    visit: &v,
+                    verify: false,
                 }
-            } else if *rows != entries {
-                self.locate(p, &table, root, *rows, entries);
+                .run(root)
+                .acc;
             }
-        }
+            if p.lost.load(Relaxed) {
+                self.report.unverified(format!("{}: contents not compared with the table", p.name));
+                return;
+            }
+            if p.partial.load(Relaxed) {
+                self.report.unverified(format!("{}: values of some expressions were not verified", p.name));
+            }
+            if p.unsure.load(Relaxed) {
+                self.report
+                    .unverified(format!("{}: condition not computed for some rows, which could be missing", p.name));
+            }
+            let (rows, entries) = (p.pick(rows.full, rows.stored), p.pick(i.acc.0.full, i.acc.0.stored));
+            if rows != entries {
+                self.locate(p, &table, root, rows, entries);
+                if p.exprs().chain(table.cols.iter().filter_map(|c| c.expr.as_ref())).any(Expr::folds_case) {
+                    icu(self.report, &p.name);
+                }
+            }
+        });
         t.rows
+    }
+
+    fn entries(&self, p: &Plan) -> HashSet<u64> {
+        // The structure is verified in the main scan; this one only collects.
+        let visit = IndexVisit { plan: p, collect: true };
+        let report = Report::default();
+        Walk { db: self.db, name: &p.name, kind: Kind::Index(&p.order), report: &report, visit: &visit, verify: false }
+            .run(p.root)
+            .acc
+            .1
+            .into_iter()
+            .collect()
     }
 
     fn locate(&self, p: &Plan, table: &Table, root: u32, rows: Sum, entries: Sum) {
         if rows.n != entries.n {
-            self.report.error(|| format!("wrong # of entries in index {}: {} instead of {}", p.name, entries.n, rows.n));
+            self.report
+                .error(|| format!("wrong # of entries in index {}: {} instead of {}", p.name, entries.n, rows.n));
         }
         let buckets: Vec<AtomicU64> = std::iter::repeat_with(AtomicU64::default).take(BUCKETS).collect();
         let pass = |collect| {
-            let new = |table| Locate { plan: p, table, enc: self.db.encoding, buckets: &buckets, collect, found: Mutex::default() };
+            let new = |table| Locate {
+                plan: p,
+                table,
+                enc: self.db.encoding,
+                buckets: &buckets,
+                collect,
+                found: Mutex::default(),
+            };
             let (vt, vi) = (new(Some(table)), new(None));
             let order = table.primary().filter(|_| table.without_rowid).map(table_order);
             let kind = order.as_ref().map_or(Kind::Rowid, Kind::Index);
             let quiet = Report::default();
             rayon::join(
                 || Walk { db: self.db, name: "", kind, report: &quiet, visit: &vt, verify: false }.run(root),
-                || Walk { db: self.db, name: "", kind: Kind::Index(&p.order), report: &quiet, visit: &vi, verify: false }.run(p.root),
+                || {
+                    Walk {
+                        db: self.db,
+                        name: "",
+                        kind: Kind::Index(&p.order),
+                        report: &quiet,
+                        visit: &vi,
+                        verify: false,
+                    }
+                    .run(p.root)
+                },
             );
             let take = |v: Locate| v.found.into_inner().unwrap_or_else(|e| e.into_inner());
             (take(vt), take(vi))
@@ -707,9 +977,13 @@ fn table_order(pk: &Constraint) -> Order {
 
 /// sqlite_autoindex_TABLE_N belongs to the Nth constraint.
 fn automatic_index(t: &Table, name: &str, used: &mut Vec<usize>) -> Option<Index> {
-    let (of, n) = name.strip_prefix("sqlite_autoindex_")?.rsplit_once('_')?;
-    let n = n.parse::<usize>().ok().filter(|_| of.eq_ignore_ascii_case(&t.name))?.checked_sub(1)?;
-    let c = t.constraints.get(n)?;
+    let n = name.rsplit_once('_')?.1.parse::<usize>().ok()?;
+    if !name.eq_ignore_ascii_case(&format!("sqlite_autoindex_{}_{n}", t.name)) {
+        return None;
+    }
+    let n = n.checked_sub(1)?;
+    // The primary key of a table without rowid is the table itself.
+    let c = t.constraints.get(n).filter(|c| !(t.without_rowid && c.primary))?;
     used.push(n);
-    Some(Index { name: name.to_string(), table: t.name.clone(), key: c.key.clone(), unique: true, filter: Filter::All })
+    Some(Index { name: name.to_string(), table: t.name.clone(), key: c.key.clone(), unique: true, filter: None })
 }

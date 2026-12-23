@@ -2,8 +2,11 @@
 
 mod btree;
 mod check;
+mod expr;
 mod hash;
+mod like;
 mod pager;
+mod query;
 mod report;
 mod schema;
 mod sql;
@@ -16,9 +19,9 @@ pub struct Outcome {
     /// Sorted; at most 10,000 are kept.
     pub errors: Vec<String>,
     pub error_count: u64,
-    /// Things that could not be verified.
+    /// What could not be verified, and other remarks.
     pub notes: Vec<String>,
-    /// Some definition could not be read, so finding no errors does not mean there are none.
+    /// Something could not be verified, so finding no errors does not mean there are none.
     pub incomplete: bool,
     pub stats: Stats,
     pub pages: u32,

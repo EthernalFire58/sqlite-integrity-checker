@@ -8,7 +8,8 @@ fn assert_sound(what: &str, t: &Temp) -> Vec<String> {
     assert_eq!(sqlite_verdict(&t.0), Ok(vec![]), "{what}: the test database itself is broken");
     let o = check_file(&t.0).unwrap();
     assert!(o.errors.is_empty(), "{what}: {:#?}", &o.errors[..o.errors.len().min(8)]);
-    assert!(!o.changed && !o.incomplete, "{what}: {:?}", o.notes);
+    assert!(!o.changed, "{what}");
+    assert_eq!(o.incomplete, !o.notes.is_empty(), "{what}: {:?}", o.notes);
     o.notes
 }
 
@@ -18,8 +19,7 @@ fn every_schema() {
         for seed in 0..4 {
             let t = build(name, sql, seed * 1000 + 17, 1500);
             let notes = assert_sound(name, &t);
-            let expected = matches!(name, "partial" | "expression" | "generated" | "constraints" | "fts");
-            assert_eq!(!notes.is_empty(), expected, "{name}: {notes:?}");
+            assert_eq!(!notes.is_empty(), name == "fts", "{name}: {notes:?}");
         }
     }
 }
@@ -88,7 +88,11 @@ fn reads_committed_wal_content() {
 #[test]
 fn unusable_files_are_refused() {
     let t = Temp::new("text");
-    std::fs::write(&t.0, "just some text that is long enough to hold a header, but is not a database at all, honestly, really not").unwrap();
+    std::fs::write(
+        &t.0,
+        "just some text that is long enough to hold a header, but is not a database at all, honestly, really not",
+    )
+    .unwrap();
     assert!(check_file(&t.0).is_err());
     assert!(check_file(&std::env::temp_dir()).is_err());
     let t = build("hot", schemas()[0].1, 3, 100);

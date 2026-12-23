@@ -24,7 +24,9 @@ const ROWS: &str = "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM 
 
 #[test]
 fn logical_damage() {
-    let t = format!("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT); CREATE INDEX ia ON t(a); CREATE INDEX ip ON t(b) WHERE b > 10; {ROWS} INSERT INTO t SELECT i, 'v'||i, i FROM n;");
+    let t = format!(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT); CREATE INDEX ia ON t(a); CREATE INDEX ip ON t(b) WHERE b > 10; {ROWS} INSERT INTO t SELECT i, 'v'||i, i FROM n;"
+    );
     // While the index is hidden from the schema, SQLite does not maintain it.
     let hide = |ix: &str, dml: &str| {
         format!(
@@ -36,13 +38,35 @@ fn logical_damage() {
     logical("extra", &t, &hide("ia", "DELETE FROM t WHERE id=77"), "entry ('v77', 77) in index ia matches no row");
     logical("changed", &t, &hide("ia", "UPDATE t SET a='V77' WHERE id=77"), "row 77 missing from index ia");
     logical("partial", &t, &hide("ip", "UPDATE t SET b=5 WHERE id=77"), "wrong # of entries in index ip");
-    let redefine = |from: &str, to: &str| format!("UPDATE sqlite_schema SET sql=replace(sql, '{from}', '{to}'); PRAGMA schema_version=1000;");
-    logical("unique", &format!("{t} INSERT INTO t VALUES(9000, 'v5', 1);"), &redefine("CREATE INDEX ia", "CREATE UNIQUE INDEX ia"), "non-unique entry ('v5')");
-    logical("null", &format!("{t} INSERT INTO t VALUES(9000, NULL, 1);"), &redefine("a TEXT", "a TEXT NOT NULL"), "NULL value in t.a (row 9000)");
+    let redefine = |from: &str, to: &str| {
+        format!("UPDATE sqlite_schema SET sql=replace(sql, '{from}', '{to}'); PRAGMA schema_version=1000;")
+    };
+    logical(
+        "unique",
+        &format!("{t} INSERT INTO t VALUES(9000, 'v5', 1);"),
+        &redefine("CREATE INDEX ia", "CREATE UNIQUE INDEX ia"),
+        "non-unique entry ('v5')",
+    );
+    logical(
+        "null",
+        &format!("{t} INSERT INTO t VALUES(9000, NULL, 1);"),
+        &redefine("a TEXT", "a TEXT NOT NULL"),
+        "NULL value in t.a (row 9000)",
+    );
     logical("check", &t, &redefine("b INT", "b INT CHECK(b<>42)"), "CHECK constraint failed in t (row 42)");
     logical("type", &t, &redefine("b INT", "b TEXT"), "NUMERIC value in t.b");
-    logical("strict", &format!("{t} INSERT INTO t VALUES(9000, 'x', 'y');"), &redefine("b INT)", "b INT) STRICT"), "non-INT value in t.b (row 9000)");
-    logical("collation", &format!("{t} INSERT INTO t VALUES(9000, 'V1', 1);"), &redefine("ON t(a)", "ON t(a COLLATE NOCASE)"), "out of order");
+    logical(
+        "strict",
+        &format!("{t} INSERT INTO t VALUES(9000, 'x', 'y');"),
+        &redefine("b INT)", "b INT) STRICT"),
+        "non-INT value in t.b (row 9000)",
+    );
+    logical(
+        "collation",
+        &format!("{t} INSERT INTO t VALUES(9000, 'V1', 1);"),
+        &redefine("ON t(a)", "ON t(a COLLATE NOCASE)"),
+        "out of order",
+    );
     logical("renamed", &t, &redefine("INDEX ia", "INDEX ib"), "ia: schema entry does not match");
     logical("leak", &t, "DELETE FROM sqlite_schema WHERE name='ia'; PRAGMA schema_version=1000;", "never used");
 }
@@ -72,23 +96,7 @@ fn fuzz(shard: u64, rounds: u64) {
         let mut r = Rng((shard + 100 * seed()) << 32 | i);
         let (name, base) = &bases[r.below(bases.len())];
         let mut b = base.clone();
-        let page = match (b[16], b[17]) {
-            (0, 1) => 65536,
-            (h, l) => usize::from(h) << 8 | usize::from(l),
-        };
-        for _ in 0..1 + r.below(3) {
-            let p = r.below(b.len() / page) * page;
-            // Page headers and cell pointers are the interesting part.
-            let at = if r.below(2) == 0 { p + r.below(40) } else { p + r.below(page) };
-            // The file header decides whether the file is a database at all; tested elsewhere.
-            let at = if at < 28 { 100 + at } else { at };
-            b[at] = match r.below(4) {
-                0 => 0,
-                1 => 0xff,
-                2 => b[at] ^ 1 << r.below(8),
-                _ => r.bits() as u8,
-            };
-        }
+        damage(&mut r, &mut b);
         if b == *base {
             continue;
         }
@@ -98,34 +106,14 @@ fn fuzz(shard: u64, rounds: u64) {
         let ours = check_file(&t.0);
         let bad = ours.as_ref().map_or(true, |o| o.error_count > 0 || o.incomplete);
         if theirs != Ok(vec![]) {
-            // A miss is acceptable only if the output says that very object was not verified.
-            let known = theirs.as_ref().is_ok_and(|v| {
-                v.iter().all(|e| {
-                    let words: Vec<_> = e.split(' ').collect();
-                    let object = if e.contains("imprecise") { words[1] } else { words[words.len() - 1] };
-                    ours.as_ref().is_ok_and(|o| {
-                        o.notes.iter().any(|n| n.starts_with(&format!("{object}:")))
-                    })
-                })
-            });
-            let known = known || theirs.as_ref().is_ok_and(|v| {
-                let nul = |e: &str| e.strip_prefix("TEXT value in ").is_some_and(|c| ours.as_ref().is_ok_and(|o| o.notes.iter().any(|n| n.starts_with(&format!("{c}: text with NUL")))));
-                v.iter().all(|e| nul(e) || (name == &"fts" && e.contains("fts5") | e.contains("FTS5")))
-            });
-            // Not covered, and documented as such: the SQL of views and triggers; custom collations.
-            let known = known
-                || theirs.as_ref().is_err_and(|e| {
-                    let noted = |s: &str| ours.as_ref().is_ok_and(|o| o.notes.iter().any(|n| n.contains(s)));
-                    e.contains("schema (vw)") || (e.contains("fts5") && noted("virtual table")) || e.contains("schema (tr)") || (e.contains("unknown function") && noted("condition not understood")) || (e.contains("no such collation") && noted("unknown collation"))
-                });
-            if !bad && !known {
+            if !bad {
                 if let Ok(dir) = std::env::var("FUZZ_KEEP") {
                     std::fs::write(format!("{dir}/{name}-{shard}-{i}.db"), &b).unwrap();
                 }
-                missed.push(format!("shard {shard} round {i} ({name}): missed {theirs:?}"));
-            }
-            if !bad {
-                println!("noted only: {name} {theirs:?} notes={:?}", ours.as_ref().unwrap().notes);
+                missed.push(format!(
+                    "shard {shard} round {i} ({name}): missed {theirs:?}, notes {:?}",
+                    ours.as_ref().unwrap().notes
+                ));
             }
             caught += u32::from(bad);
         } else if bad {
@@ -136,6 +124,94 @@ fn fuzz(shard: u64, rounds: u64) {
     println!("shard {shard}: caught {caught}, stricter {stricter}");
     assert!(missed.is_empty(), "{missed:#?}");
     assert!(caught > rounds as u32 / 4);
+}
+
+/// Damage to nothing but the text of a definition, by letters and by words.
+fn fuzz_sql(shard: u64) {
+    let mut bases: Vec<(String, Temp)> =
+        schemas().into_iter().map(|(n, s)| (n.to_string(), build(n, s, 60 + shard, 40))).collect();
+    let extra = "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, a VARCHAR(20) COLLATE nocase NOT NULL ON CONFLICT ABORT DEFAULT 'x', \
+         b DECIMAL(10, -2) UNIQUE REFERENCES t(id) ON DELETE SET NULL ON UPDATE NO ACTION MATCH FULL DEFERRABLE INITIALLY DEFERRED, \
+         c REAL CONSTRAINT k CHECK (c IS NULL OR c BETWEEN -1e99 AND 1e99), d DEFAULT (1 + 2), \
+         e INT GENERATED ALWAYS AS (b + 1) STORED, CONSTRAINT p UNIQUE (a, c DESC) ON CONFLICT IGNORE, \
+         FOREIGN KEY (a, b) REFERENCES u (x, y) ON DELETE CASCADE, CHECK (a <> 'zz')); \
+         CREATE UNIQUE INDEX IF NOT EXISTS i1 ON t(id DESC, a COLLATE BINARY) WHERE c > 1.5 AND a IS NOT NULL;
+         CREATE VIEW w(x, y) AS WITH q AS (SELECT DISTINCT a.b, count(*) FILTER (WHERE c > 1) OVER (PARTITION BY d ORDER BY e \
+         ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) n FROM t AS a LEFT JOIN u ON a.id = u.x, (VALUES (1, 2)) z WHERE a.b IN \
+         (SELECT 1 UNION ALL SELECT 2)) SELECT b, n FROM q GROUP BY 1, 2 HAVING n > 1 ORDER BY 1 DESC LIMIT 5 OFFSET 1;
+         CREATE TRIGGER g AFTER UPDATE OF a, b ON t FOR EACH ROW WHEN new.b <> old.b BEGIN \
+         INSERT OR IGNORE INTO t(a, b) VALUES (new.a, 1), ('q', 2) ON CONFLICT (b) DO UPDATE SET c = excluded.c + 1 WHERE d; \
+         UPDATE t SET a = 1, (b, c) = (SELECT 1, 2) WHERE EXISTS (SELECT 1); DELETE FROM t WHERE id = old.id; \
+         SELECT CASE WHEN new.a THEN RAISE(ABORT, 'no') ELSE CAST(1 AS INT) END; END;";
+    bases.push(("rich".into(), build("rich", extra, 5, 40)));
+    let (mut rejected, mut accepted, mut unsure) = (0, 0, 0);
+    let mut problems = vec![];
+    for i in 0..env("FUZZ_ROUNDS", 400) {
+        let mut r = Rng((shard + 100 * seed()) << 32 | i);
+        let (name, base) = &bases[r.below(bases.len())];
+        let f = Temp::new("fuzzsql");
+        std::fs::copy(&base.0, &f.0).unwrap();
+        let c = Connection::open(&f.0).unwrap();
+        c.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false).unwrap();
+        c.execute_batch("PRAGMA synchronous=OFF; PRAGMA writable_schema=ON").unwrap();
+        let rows: Vec<(i64, String)> = c
+            .prepare("SELECT rowid, sql FROM sqlite_schema WHERE sql IS NOT NULL")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let (id, sql) = &rows[r.below(rows.len())];
+        let changed = if r.below(2) == 0 {
+            let mut v: Vec<char> = sql.chars().collect();
+            let at = r.below(v.len());
+            let any = [
+                '(', ')', ',', '\'', '"', 'x', '1', ' ', '-', '.', '[', ';', '%', '\u{e9}', '\0', '\u{b}', '+', '/',
+                '*', 'e',
+            ];
+            match r.below(4) {
+                0 => drop(v.remove(at)),
+                1 => v.insert(at, any[r.below(any.len())]),
+                2 => v[at] = any[r.below(any.len())],
+                _ => v.truncate(at),
+            }
+            v.into_iter().collect::<String>()
+        } else {
+            let mut v: Vec<&str> = sql.split_inclusive([' ', ',', '(', ')']).collect();
+            let (a, b) = (r.below(v.len()), r.below(v.len()));
+            match r.below(3) {
+                0 => drop(v.remove(a)),
+                1 => v.insert(a, v[b]),
+                _ => v.swap(a, b),
+            }
+            v.concat()
+        };
+        c.execute("UPDATE sqlite_schema SET sql = ? WHERE rowid = ?", rusqlite::params![changed, id]).unwrap();
+        drop(c);
+        let theirs = sqlite_verdict(&f.0);
+        let o = check_file(&f.0).unwrap();
+        let alarm = o.error_count > 0 || o.incomplete;
+        match &theirs {
+            Ok(v) if v.is_empty() => {
+                accepted += 1;
+                unsure += u32::from(o.incomplete);
+                if o.error_count > 0 {
+                    problems.push(format!("FALSE ALARM {shard}/{i} ({name}): {:?}\n    {changed:?}", &o.errors[..1]));
+                }
+            }
+            _ => {
+                rejected += 1;
+                if !alarm {
+                    problems
+                        .push(format!("SILENT {shard}/{i} ({name}): {theirs:?} notes={:?}\n    {changed:?}", o.notes));
+                }
+            }
+        }
+    }
+    println!("sql {shard}: {rejected} rejected by SQLite, {accepted} accepted, {unsure} of those not understood");
+    let n = problems.len();
+    problems.truncate(25);
+    assert!(n == 0, "{n} problems\n{}", problems.join("\n"));
 }
 
 /// A damaged log: SQLite ignores everything after the last intact commit, and so must we.
@@ -211,3 +287,13 @@ fn fuzz_header() {
 
 macro_rules! shards { ($($f:ident $n:literal)*) => { $(#[test] fn $f() { fuzz($n, env("FUZZ_ROUNDS", 400)) })* } }
 shards! { fuzz_a 1 fuzz_b 2 fuzz_c 3 fuzz_d 4 }
+
+#[test]
+fn fuzz_sql_a() {
+    fuzz_sql(1);
+}
+
+#[test]
+fn fuzz_sql_b() {
+    fuzz_sql(2);
+}

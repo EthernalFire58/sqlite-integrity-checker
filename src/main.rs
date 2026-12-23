@@ -12,25 +12,27 @@ Usage: sqlite-parcheck [OPTIONS] FILE...
 Options:
   -j, --threads N      number of threads (default: 4 per core, as some wait for the disk)
   -m, --max-errors N   errors to print per file (default: 100)
+  -a, --accept-notes   exit with 0 even if the notes list something that was not checked
   -q, --quiet          print only problems
   -h, --help           show this help
   -V, --version        show the version
 
 Exit status:
-  0  no corruption found
-  1  corruption found
-  2  a file could not be checked completely, or changed while it was being checked
+  0  everything was checked, and no corruption was found
+  1  corruption was found
+  2  no verdict: a file could not be checked, or only in part, or changed meanwhile
 ";
 
 struct Args {
     threads: usize,
     max_errors: usize,
     quiet: bool,
+    accept: bool,
     files: Vec<PathBuf>,
 }
 
 fn parse() -> Result<Option<Args>, String> {
-    let mut a = Args { threads: 0, max_errors: 100, quiet: false, files: vec![] };
+    let mut a = Args { threads: 0, max_errors: 100, quiet: false, accept: false, files: vec![] };
     let mut it = std::env::args_os().skip(1);
     let mut only_files = false;
     while let Some(s) = it.next() {
@@ -47,6 +49,7 @@ fn parse() -> Result<Option<Args>, String> {
                 println!("sqlite-parcheck {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
+            Some("-a" | "--accept-notes") if !only_files => a.accept = true,
             Some("-q" | "--quiet") if !only_files => a.quiet = true,
             Some("-j" | "--threads") if !only_files => a.threads = number(it.next())?,
             Some("-m" | "--max-errors") if !only_files => a.max_errors = number(it.next())?,
@@ -107,12 +110,13 @@ fn main() -> ExitCode {
             println!("{name}: CORRUPT, {error_count} errors");
             status = status.max(1);
         } else if incomplete {
-            println!("{name}: INCOMPLETE, no errors found in the part that could be checked");
-            status = 2;
+            println!("{name}: INCOMPLETE, no errors found, but the notes list what could not be checked");
+            if !args.accept {
+                status = 2;
+            }
         } else if !args.quiet {
-            let but = if notes.is_empty() { "" } else { ", except for what the notes list" };
             println!(
-                "{name}: ok{but} ({} tables, {} indexes, {} rows, {pages} pages in {:.2}s)",
+                "{name}: ok ({} tables, {} indexes, {} rows, {pages} pages in {:.2}s)",
                 stats.tables,
                 stats.indexes,
                 stats.rows,

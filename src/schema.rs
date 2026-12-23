@@ -1,7 +1,11 @@
 //! Turns the SQL text stored in `sqlite_schema` into the layout of tables and indexes.
+//!
+//! `None` means that SQLite would refuse the definition, or, rarely, that it uses something
+//! which is not supported here.
 
-use crate::sql::*;
-use crate::value::{Coll, Encoding, Val, portable_decimal, real_as_int, text_to_number};
+use crate::expr::{Affinity, Ast, ColInfo, Expr, Place, Scope, apply_affinity, type_name};
+use crate::sql::{Cur, Quote, Tok, tokenize};
+use crate::value::{Coll, Encoding, Val};
 use std::borrow::Cow;
 
 #[derive(Clone, Debug)]
@@ -26,24 +30,47 @@ pub struct Column {
     pub not_null: bool,
     pub default: Default,
     pub generated: Generated,
+    /// Computes a virtual column.
+    pub expr: Option<Expr>,
+    /// False if some value of this column cannot be known here.
+    pub certain: bool,
     /// Upper-case declared type, for STRICT tables.
     pub strict_type: String,
     /// Position in the stored record; `None` for virtual columns.
     pub stored: Option<usize>,
 }
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, Debug)]
+pub enum Key {
+    Col(usize),
+    Expr(Expr),
+}
+
+#[derive(Clone, Debug)]
 pub struct KeyPart {
-    /// `None` for an expression.
-    pub col: Option<usize>,
+    pub key: Key,
     pub coll: Coll,
     pub desc: bool,
+}
+
+impl KeyPart {
+    pub fn col(&self) -> Option<usize> {
+        match self.key {
+            Key::Col(c) => Some(c),
+            Key::Expr(_) => None,
+        }
+    }
+    /// The same column with the same collation.
+    pub fn same(&self, o: &KeyPart) -> bool {
+        self.col().is_some() && self.col() == o.col() && self.coll == o.coll
+    }
 }
 
 #[derive(Debug)]
 pub struct Constraint {
     pub key: Vec<KeyPart>,
     pub primary: bool,
+    conflict: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -56,14 +83,9 @@ pub struct Table {
     pub strict: bool,
     /// UNIQUE and PRIMARY KEY constraints, in the order that numbers the automatic indexes.
     pub constraints: Vec<Constraint>,
-    pub checks: Vec<Option<Pred>>,
-}
-
-#[derive(Debug)]
-pub enum Filter {
-    All,
-    Where(Pred),
-    Unsupported,
+    pub checks: Vec<Expr>,
+    /// Every function used in the definition that SQLite does not have.
+    pub unknown_functions: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -72,130 +94,130 @@ pub struct Index {
     pub table: String,
     pub key: Vec<KeyPart>,
     pub unique: bool,
-    pub filter: Filter,
-}
-
-fn affinity(ty: &str) -> Affinity {
-    let t = ty.to_ascii_lowercase();
-    let first = |ws: &[&str]| ws.iter().any(|w| t.contains(w));
-    if first(&["int"]) {
-        Affinity::Integer
-    } else if first(&["char", "clob", "text"]) {
-        Affinity::Text
-    } else if t.is_empty() || first(&["blob"]) {
-        Affinity::Blob
-    } else if first(&["real", "floa", "doub"]) {
-        Affinity::Real
-    } else {
-        Affinity::Numeric
-    }
+    pub filter: Option<Expr>,
 }
 
 /// The name of the virtual table that `sql` creates.
 pub fn virtual_table(sql: &str) -> Option<String> {
-    let t = tokenize(sql)?;
-    let mut c = Cur { t: &t, i: 0 };
-    let name = (c.kw("create") && c.kw("virtual") && c.kw("table")).then(|| c.next()?.name())??;
-    (c.kw("using") && c.next()?.name().is_some()).then(|| name.to_string())
-}
-
-fn is_rowid(name: &str) -> bool {
-    ["rowid", "oid", "_rowid_"].iter().any(|r| name.eq_ignore_ascii_case(r))
-}
-
-/// Converts a DEFAULT literal the way storing it in the column would.
-fn apply_affinity(v: Val<'static>, a: Affinity, enc: Encoding) -> Default {
-    Default::Value(match v {
-        Val::Text(t) if a.is_numeric() => match text_to_number(&enc.decode(&t)) {
-            Some(Val::Real(_)) if !portable_decimal(&String::from_utf8_lossy(&enc.decode(&t))) => return Default::Unknown,
-            Some(n) => n,
-            None if t.contains(&0) && enc == Encoding::Utf8 => return Default::Unknown,
-            None => Val::Text(t),
-        },
-        Val::Int(i) if a == Affinity::Text => Val::Text(Cow::Owned(enc.encode(&i.to_string()))),
-        // SQLite's float formatting is not reproduced here.
-        Val::Real(_) if a == Affinity::Text => return Default::Unknown,
-        Val::Real(r) if a.is_numeric() => real_as_int(r).map_or(Val::Real(r), Val::Int),
-        v => v,
-    })
-}
-
-/// Cursor over a token slice.
-struct Cur<'t> {
-    t: &'t [Tok],
-    i: usize,
-}
-
-impl<'t> Cur<'t> {
-    fn peek(&self) -> Option<&'t Tok> {
-        self.t.get(self.i)
-    }
-    fn next(&mut self) -> Option<&'t Tok> {
-        self.i += 1;
-        self.t.get(self.i - 1)
-    }
-    fn at(&self, kw: &str) -> bool {
-        self.peek().is_some_and(|t| t.is_kw(kw))
-    }
-    fn kw(&mut self, kw: &str) -> bool {
-        let hit = self.at(kw);
-        self.i += usize::from(hit);
-        hit
-    }
-    fn parens(&mut self) -> Option<&'t [Tok]> {
-        self.peek().filter(|t| t.is_sym("("))?;
-        let end = close_paren(self.t, self.i)?;
-        let inner = &self.t[self.i + 1..end - 1];
-        self.i = end;
-        Some(inner)
-    }
-    fn one_of(&mut self, words: &[&str]) -> Option<()> {
-        words.iter().any(|w| self.kw(w)).then_some(())
-    }
-    fn conflict(&mut self) -> Option<()> {
-        if self.at("on") && self.t.get(self.i + 1).is_some_and(|t| t.is_kw("conflict")) {
-            self.i += 2;
-            self.one_of(&["rollback", "abort", "fail", "ignore", "replace"])?;
-        }
-        Some(())
-    }
-    fn references(&mut self) -> Option<()> {
-        self.next()?.name()?;
-        if self.peek().is_some_and(|t| t.is_sym("(")) {
-            self.parens()?;
-        }
-        loop {
-            if self.kw("on") {
-                self.one_of(&["delete", "update", "insert"])?;
-                if self.kw("set") {
-                    self.one_of(&["null", "default"])?;
-                } else if self.kw("no") {
-                    self.one_of(&["action"])?;
-                } else {
-                    self.one_of(&["cascade", "restrict"])?;
-                }
-            } else if self.kw("match") {
-                self.next()?;
-            } else if self.at("not") && self.t.get(self.i + 1).is_some_and(|t| t.is_kw("deferrable")) {
-                self.i += 1;
-            } else if self.kw("deferrable") {
-                if self.kw("initially") {
-                    self.one_of(&["deferred", "immediate"])?;
-                }
-            } else {
-                return Some(());
+    let t = tokenize(sql);
+    let mut c = Cur::new(&t);
+    c.need(&["create", "virtual", "table"])?;
+    if_not_exists(&mut c)?;
+    let name = c.name()?;
+    c.need(&["using"])?;
+    c.name()?;
+    if c.sym("(") {
+        let mut depth = 1;
+        while depth > 0 {
+            match c.next()? {
+                Tok::Sym("(") => depth += 1,
+                Tok::Sym(")") => depth -= 1,
+                Tok::Illegal => return None,
+                _ => {}
             }
         }
     }
+    c.end()?;
+    Some(name.to_string())
 }
 
-const CONSTRAINT_KW: [&str; 11] = [
-    "constraint", "primary", "not", "null", "unique", "check", "default", "collate", "references", "generated", "as",
-];
+pub fn if_not_exists(c: &mut Cur) -> Option<()> {
+    if c.kw("if") { c.need(&["not", "exists"]) } else { Some(()) }
+}
+
+/// `ON CONFLICT action`, if present.
+fn conflict(c: &mut Cur) -> Option<Option<usize>> {
+    if !(c.at("on") && c.peek2().is_some_and(|t| t.is_kw("conflict"))) {
+        return Some(None);
+    }
+    c.i += 2;
+    conflict_action(c).map(Some)
+}
+
+pub fn conflict_action(c: &mut Cur) -> Option<usize> {
+    c.one_of(&["rollback", "abort", "fail", "ignore", "replace"])
+}
+
+/// `( name [COLLATE name] [ASC | DESC], ... )`
+pub fn names(c: &mut Cur) -> Option<Vec<String>> {
+    c.need_sym("(")?;
+    let mut out = vec![];
+    loop {
+        out.push(c.name()?.to_string());
+        if c.kw("collate") {
+            c.next()?.plain_name()?;
+        }
+        let _ = c.kw("asc") || c.kw("desc");
+        if c.sym(")") {
+            return Some(out);
+        }
+        c.need_sym(",")?;
+    }
+}
+
+/// What follows REFERENCES. Returns the number of columns named.
+fn references(c: &mut Cur) -> Option<Option<usize>> {
+    c.name()?;
+    let cols = if c.at_sym("(") { Some(names(c)?.len()) } else { None };
+    loop {
+        if c.kw("on") {
+            c.one_of(&["delete", "update", "insert"])?;
+            if c.kw("set") {
+                c.one_of(&["null", "default"])?;
+            } else if c.kw("no") {
+                c.need(&["action"])?;
+            } else {
+                c.one_of(&["cascade", "restrict"])?;
+            }
+        } else if c.kw("match") {
+            c.name()?;
+        } else {
+            return Some(cols);
+        }
+    }
+}
+
+/// `[NOT] DEFERRABLE ...`, if present.
+fn deferrable(c: &mut Cur) -> Option<bool> {
+    if c.at("not") && c.peek2().is_some_and(|t| t.is_kw("deferrable")) {
+        c.i += 1;
+    }
+    if !c.kw("deferrable") {
+        return Some(false);
+    }
+    if c.kw("initially") {
+        c.one_of(&["deferred", "immediate"])?;
+    }
+    Some(true)
+}
+
+/// `expr [ASC | DESC], ...`, up to but excluding what ends the list.
+fn sort_list(c: &mut Cur) -> Option<Vec<(Ast, bool)>> {
+    let mut out = vec![];
+    loop {
+        let e = Ast::parse(c)?;
+        let desc = c.kw("desc");
+        if !desc {
+            c.kw("asc");
+        }
+        out.push((e, desc));
+        if !c.sym(",") {
+            return Some(out);
+        }
+    }
+}
+
+/// The name that a key part consists of, if it does. A string counts as well.
+fn key_name(a: &Ast) -> Option<&str> {
+    match a {
+        Ast::Name(n, _) | Ast::Str(n) => Some(n),
+        _ => None,
+    }
+}
 
 /// Before all columns are known, a missing collation means "that of the column".
 struct RawPart {
-    col: Option<usize>,
+    col: usize,
     coll: Option<Coll>,
     desc: bool,
 }
@@ -203,330 +225,374 @@ struct RawPart {
 struct RawConstraint {
     key: Vec<RawPart>,
     primary: bool,
+    conflict: Option<usize>,
 }
 
-fn key_parts(t: &[Tok], names: &[String]) -> Option<Vec<RawPart>> {
-    split_commas(t)
-        .into_iter()
-        .map(|mut t| {
-            let mut desc = false;
-            if let [head @ .., last] = t
-                && (last.is_kw("asc") || last.is_kw("desc"))
-            {
-                desc = last.is_kw("desc");
-                t = head;
-            }
-            let mut coll = None;
-            loop {
-                t = strip_parens(t);
-                match t {
-                    [head @ .., c, name] if c.is_kw("collate") && !head.is_empty() => {
-                        // The outermost COLLATE wins.
-                        coll.get_or_insert(Coll::from_name(name.name()?));
-                        t = head;
-                    }
-                    _ => break,
-                }
-            }
-            let col = match t {
-                [] => return None,
-                [k] => k.name().and_then(|n| names.iter().position(|c| c.eq_ignore_ascii_case(n))),
-                _ => None,
-            };
-            if col.is_none() && !plausible(t, &|n| names.iter().any(|c| c.eq_ignore_ascii_case(n))) {
-                return None;
-            }
-            if col.is_none() && coll.is_none() {
-                // Order of an expression: depends on the columns inside, so do not guess.
-                coll = Some(Coll::Unknown("expression".into()));
-            }
-            Some(RawPart { col, coll, desc })
-        })
-        .collect()
+/// What is collected while reading the columns and constraints of a table.
+struct Builder {
+    cols: Vec<Column>,
+    raw: Vec<RawConstraint>,
+    checks: Vec<Ast>,
+    generated: Vec<(usize, Ast)>,
+    rowid_alias: Option<usize>,
+    alias_desc: bool,
+    pk_cols: Option<Vec<usize>>,
+    autoincrement: bool,
 }
 
-impl Table {
-    pub fn col(&self, name: &str) -> Option<usize> {
+impl Builder {
+    fn new() -> Builder {
+        Builder {
+            cols: vec![],
+            raw: vec![],
+            checks: vec![],
+            generated: vec![],
+            rowid_alias: None,
+            alias_desc: false,
+            pk_cols: None,
+            autoincrement: false,
+        }
+    }
+
+    fn col(&self, name: &str) -> Option<usize> {
         self.cols.iter().position(|c| c.name.eq_ignore_ascii_case(name))
     }
 
+    fn primary_key(&mut self, key: Vec<RawPart>, inline: bool, conflict: Option<usize>, auto: bool) -> Option<()> {
+        if self.pk_cols.is_some() {
+            return None;
+        }
+        self.pk_cols = Some(key.iter().map(|k| k.col).collect());
+        if let [RawPart { col, desc, .. }] = key[..]
+            && self.cols[col].strict_type == "INTEGER"
+            && !(inline && desc)
+        {
+            self.rowid_alias = Some(col);
+            self.alias_desc = desc;
+            self.autoincrement = auto;
+            return Some(());
+        }
+        self.raw.push(RawConstraint { key, primary: true, conflict });
+        (!auto).then_some(())
+    }
+
+    fn column(&mut self, c: &mut Cur, enc: Encoding, strict: bool) -> Option<()> {
+        let index = self.cols.len();
+        let name = c.name()?.to_string();
+        if self.col(&name).is_some() {
+            return None;
+        }
+        let ty = type_name(c)?;
+        let affinity = match ty.to_ascii_uppercase().as_str() {
+            "" => Affinity::Blob,
+            "ANY" if strict => Affinity::Blob,
+            _ => Affinity::of_type(&ty),
+        };
+        self.cols.push(Column {
+            name,
+            affinity,
+            coll: Coll::Binary,
+            not_null: false,
+            default: Default::Value(Val::Null),
+            generated: Generated::No,
+            expr: None,
+            certain: true,
+            strict_type: ty.to_ascii_uppercase(),
+            stored: None,
+        });
+        let mut has_default = false;
+        loop {
+            if c.kw("constraint") {
+                c.name()?;
+            } else if c.kw("primary") {
+                c.need(&["key"])?;
+                let desc = c.kw("desc");
+                if !desc {
+                    c.kw("asc");
+                }
+                let conflict = conflict(c)?;
+                let auto = c.kw("autoincrement");
+                self.primary_key(vec![RawPart { col: index, coll: None, desc }], true, conflict, auto)?;
+            } else if deferrable(c)? {
+            } else if c.kw("not") {
+                c.need(&["null"])?;
+                conflict(c)?;
+                self.cols[index].not_null = true;
+            } else if c.kw("null") {
+                conflict(c)?;
+            } else if c.kw("unique") {
+                let conflict = conflict(c)?;
+                self.raw.push(RawConstraint {
+                    key: vec![RawPart { col: index, coll: None, desc: false }],
+                    primary: false,
+                    conflict,
+                });
+            } else if c.kw("check") {
+                self.checks.push(Ast::parens(c)?);
+            } else if c.kw("default") {
+                has_default = true;
+                self.cols[index].default = default(c, affinity, enc)?;
+            } else if c.kw("collate") {
+                self.cols[index].coll = Coll::from_name(c.next()?.plain_name()?);
+            } else if c.kw("references") {
+                references(c)?.is_none_or(|n| n == 1).then_some(())?;
+            } else if c.at("generated") || c.at("as") {
+                if c.kw("generated") {
+                    c.need(&["always"])?;
+                }
+                c.need(&["as"])?;
+                let e = Ast::parens(c)?;
+                let kind = match c.one_of(&["virtual", "stored"]) {
+                    Some(1) => Generated::Stored,
+                    _ => Generated::Virtual,
+                };
+                if self.cols[index].generated != Generated::No {
+                    return None;
+                }
+                self.cols[index].generated = kind;
+                self.generated.push((index, e));
+            } else {
+                break;
+            }
+        }
+        (!has_default || self.cols[index].generated == Generated::No).then_some(())
+    }
+
+    fn key(&self, list: Vec<(Ast, bool)>) -> Option<Vec<RawPart>> {
+        list.into_iter()
+            .map(|(e, desc)| {
+                let (e, coll) = e.key_part();
+                Some(RawPart { col: self.col(key_name(e)?)?, coll: coll.map(Coll::from_name), desc })
+            })
+            .collect()
+    }
+
+    fn constraint(&mut self, c: &mut Cur) -> Option<()> {
+        if c.kw("constraint") {
+            c.name()?;
+        } else if c.kw("primary") {
+            c.need(&["key"])?;
+            c.need_sym("(")?;
+            let list = sort_list(c)?;
+            let auto = c.kw("autoincrement");
+            c.need_sym(")")?;
+            let key = self.key(list)?;
+            let conflict = conflict(c)?;
+            self.primary_key(key, false, conflict, auto)?;
+        } else if c.kw("unique") {
+            c.need_sym("(")?;
+            let key = self.key(sort_list(c)?)?;
+            c.need_sym(")")?;
+            let conflict = conflict(c)?;
+            self.raw.push(RawConstraint { key, primary: false, conflict });
+        } else if c.kw("check") {
+            self.checks.push(Ast::parens(c)?);
+            conflict(c)?;
+        } else if c.kw("foreign") {
+            c.need(&["key"])?;
+            let from = names(c)?;
+            c.need(&["references"])?;
+            let to = references(c)?;
+            deferrable(c)?;
+            if to.is_some_and(|n| n != from.len()) || from.iter().any(|n| self.col(n).is_none()) {
+                return None;
+            }
+        } else {
+            return None;
+        }
+        Some(())
+    }
+}
+
+fn default(c: &mut Cur, aff: Affinity, enc: Encoding) -> Option<Default> {
+    let v = if c.at_sym("(") {
+        let e = Ast::parens(c)?;
+        if !e.is_constant() {
+            return None;
+        }
+        e.literal(enc)
+    } else if let Some(Tok::Id(n, q)) = c.peek()
+        && !["null", "current_date", "current_time", "current_timestamp"].iter().any(|w| c.at(w))
+    {
+        // DEFAULT name means the string 'name'.
+        c.name()?;
+        Ast::Name(n.clone(), *q).literal(enc).or_else(|| Some(Val::Text(Cow::Owned(enc.encode(n)))))
+    } else {
+        Ast::signed_term(c)?.literal(enc)
+    };
+    Some(v.and_then(|v| apply_affinity(v, aff, enc).ok()).map_or(Default::Unknown, Default::Value))
+}
+
+impl Table {
     pub fn primary(&self) -> Option<&Constraint> {
         self.constraints.iter().find(|c| c.primary)
     }
 
-    fn info(&self, name: &str) -> Option<ColInfo> {
-        let index = self.col(name)?;
-        let c = &self.cols[index];
-        // Virtual columns are not stored, so their value is unknown here.
-        c.stored.or(self.rowid_alias.filter(|&a| a == index))?;
-        Some(ColInfo { index, affinity: c.affinity, coll: c.coll.clone() })
+    fn resolver(&self, enc: Encoding) -> impl Fn(&Ast, Place) -> Option<Expr> + '_ {
+        let info = |c: &Column| ColInfo { name: c.name.clone(), affinity: c.affinity, coll: c.coll.clone() };
+        let cols: Vec<_> = self.cols.iter().map(info).collect();
+        move |a, place| {
+            a.resolve(&Scope {
+                table: &self.name,
+                cols: &cols,
+                rowid: !self.without_rowid,
+                rowid_alias: self.rowid_alias,
+                place,
+                enc,
+            })
+        }
     }
 
     /// `desc_ok` is false for the legacy file format, which ignores DESC in indexes.
     pub fn parse(sql: &str, enc: Encoding, desc_ok: bool) -> Option<Table> {
-        let t = tokenize(sql)?;
-        let mut c = Cur { t: &t, i: 0 };
-        if !c.kw("create") {
-            return None;
-        }
+        let t = tokenize(sql);
+        // SQLite insists on these letters coming first, without a space or comment.
+        sql.get(..2).filter(|s| s.eq_ignore_ascii_case("cr"))?;
+        let mut c = Cur::new(&t);
+        c.need(&["create"])?;
         let _ = c.kw("temp") || c.kw("temporary");
-        if !c.kw("table") {
-            return None;
-        }
-        if c.kw("if") {
-            c.i += 2;
-        }
-        let mut name = c.next()?.name()?.to_string();
-        if c.peek()?.is_sym(".") {
-            c.i += 1;
-            name = c.next()?.name()?.to_string();
-        }
-        let body = c.parens()?;
-        let (mut without_rowid, mut strict) = (false, false);
-        for opt in split_commas(&t[c.i..]) {
-            match opt {
-                [] => {}
-                [a, b] if a.is_kw("without") && b.is_kw("rowid") => without_rowid = true,
-                [a] if a.is_kw("strict") => strict = true,
-                [a] if a.is_sym(";") => {}
-                _ => return None,
+        c.need(&["table"])?;
+        if_not_exists(&mut c)?;
+        let name = c.name()?.to_string();
+        c.need_sym("(")?;
+        // STRICT affects the columns but follows them.
+        let strict = t.iter().rev().take_while(|t| !t.is_sym(")")).any(|t| t.is_kw("strict"));
+
+        let mut b = Builder::new();
+        b.column(&mut c, enc, strict)?;
+        while c.sym(",") {
+            if ["constraint", "primary", "unique", "check", "foreign"].iter().any(|w| c.at(w)) {
+                b.constraint(&mut c)?;
+                while !c.at_sym(")") {
+                    // Commas between constraints are optional.
+                    c.sym(",");
+                    b.constraint(&mut c)?;
+                }
+                break;
             }
+            b.column(&mut c, enc, strict)?;
+        }
+        c.need_sym(")")?;
+        let (mut without_rowid, mut is_strict) = (false, false);
+        while c.end().is_none() {
+            c.sym(",");
+            if c.kw("without") {
+                c.need(&["rowid"])?;
+                without_rowid = true;
+            } else {
+                c.need(&["strict"])?;
+                is_strict = true;
+            }
+            if c.end().is_none() && !c.at_sym(",") {
+                return None;
+            }
+        }
+        if is_strict != strict || b.cols.iter().all(|c| c.generated != Generated::No) {
+            return None;
         }
 
         let mut table = Table {
             name,
-            cols: vec![],
-            rowid_alias: None,
+            cols: b.cols,
+            rowid_alias: b.rowid_alias,
             without_rowid,
             strict,
             constraints: vec![],
             checks: vec![],
+            unknown_functions: vec![],
         };
-        let mut raw = vec![];
-        let mut checks = vec![];
-        let mut generated: Vec<&[Tok]> = vec![];
-        let mut names = vec![];
-        let mut pk_cols = vec![];
-        let mut alias_desc = false;
-        let mut in_constraints = false;
-        for item in split_commas(body) {
-            let is_table_constraint = !names.is_empty()
-                && item.first().is_some_and(|k| {
-                    ["constraint", "primary", "unique", "check", "foreign"].iter().any(|w| k.is_kw(w))
-                });
-            let mut c = Cur { t: item, i: 0 };
-            if in_constraints && !is_table_constraint {
+        let mut raw = b.raw;
+        if without_rowid {
+            if b.autoincrement {
                 return None;
             }
-            in_constraints = is_table_constraint;
-            if is_table_constraint {
-                while c.peek().is_some() {
-                    if c.kw("constraint") {
-                        c.next()?;
-                    } else if c.kw("primary") {
-                        c.kw("key").then_some(())?;
-                        let mut inner = c.parens()?;
-                        if let [head @ .., a] = inner
-                            && a.is_kw("autoincrement")
-                        {
-                            inner = head;
-                        }
-                        let key = key_parts(inner, &names)?;
-                        c.conflict()?;
-                        if let [RawPart { col: Some(col), desc, .. }] = key[..]
-                            && table.cols[col].strict_type == "INTEGER"
-                        {
-                            table.rowid_alias = Some(col);
-                            alias_desc = desc;
-                            pk_cols.push(col);
-                            continue;
-                        }
-                        pk_cols.extend(key.iter().filter_map(|k| k.col));
-                        raw.push(RawConstraint { key, primary: true });
-                    } else if c.kw("unique") {
-                        let key = key_parts(c.parens()?, &names)?;
-                        c.conflict()?;
-                        raw.push(RawConstraint { key, primary: false });
-                    } else if c.kw("check") {
-                        checks.push(c.parens()?);
-                        c.conflict()?;
-                    } else if c.kw("foreign") {
-                        c.kw("key").then_some(())?;
-                        c.parens()?;
-                        c.kw("references").then_some(())?;
-                        c.references()?;
-                    } else {
-                        return None;
-                    }
-                }
-                continue;
+            if let Some(col) = table.rowid_alias.take() {
+                let key = vec![RawPart { col, coll: None, desc: b.alias_desc }];
+                raw.push(RawConstraint { key, primary: true, conflict: None });
             }
-
-            let index = names.len();
-            let cname = c.next()?.name()?.to_string();
-            names.push(cname.clone());
-            let mut ty = String::new();
-            while let Some(k) = c.peek() {
-                if CONSTRAINT_KW.iter().any(|w| k.is_kw(w)) {
-                    break;
-                }
-                if k.is_sym("(") {
-                    let inner = c.parens()?;
-                    // Only one or two signed numbers may appear here; they mean nothing.
-                    let number = |t: &[Tok]| match t {
-                        [Tok::Num(_)] => true,
-                        [sign, Tok::Num(_)] => sign.is_sym("-") || sign.is_sym("+"),
-                        _ => false,
-                    };
-                    let args = split_commas(inner);
-                    if ty.is_empty() || args.len() > 2 || !args.iter().all(|t| number(t)) {
-                        return None;
-                    }
-                    break;
-                } else {
-                    if !ty.is_empty() {
-                        ty.push(' ');
-                    }
-                    ty.push_str(k.name()?);
-                    c.i += 1;
-                }
-            }
-            let mut aff = affinity(&ty);
-            let ty = ty.to_ascii_uppercase();
-            if strict && ty == "ANY" {
-                aff = Affinity::Blob;
-            }
-            let mut col = Column {
-                name: cname,
-                affinity: aff,
-                coll: Coll::Binary,
-                not_null: false,
-                default: Default::Value(Val::Null),
-                generated: Generated::No,
-                strict_type: ty,
-                stored: None,
-            };
-            while c.peek().is_some() {
-                if c.kw("constraint") {
-                    c.next()?;
-                } else if c.kw("primary") {
-                    c.kw("key").then_some(())?;
-                    let desc = c.kw("desc");
-                    c.kw("asc");
-                    c.conflict()?;
-                    c.kw("autoincrement");
-                    pk_cols.push(index);
-                    if col.strict_type == "INTEGER" && !desc {
-                        table.rowid_alias = Some(index);
-                    } else {
-                        raw.push(RawConstraint { key: vec![RawPart { col: Some(index), coll: None, desc }], primary: true });
-                    }
-                } else if c.kw("not") {
-                    c.kw("null").then_some(())?;
-                    c.conflict()?;
-                    col.not_null = true;
-                } else if c.kw("null") {
-                    c.conflict()?;
-                } else if c.kw("unique") {
-                    c.conflict()?;
-                    raw.push(RawConstraint { key: vec![RawPart { col: Some(index), coll: None, desc: false }], primary: false });
-                } else if c.kw("check") {
-                    checks.push(c.parens()?);
-                    c.conflict()?;
-                } else if c.kw("default") {
-                    let st = c.i;
-                    if c.peek()?.is_sym("(") {
-                        c.parens()?;
-                    } else {
-                        if c.peek()?.is_sym("-") || c.peek()?.is_sym("+") {
-                            c.i += 1;
-                            matches!(c.peek()?, Tok::Num(_)).then_some(())?;
-                        }
-                        c.next()?;
-                    }
-                    let t = &item[st..c.i];
-                    col.default = match (literal(t, enc), t) {
-                        (Some(v), _) => apply_affinity(v, aff, enc),
-                        // DEFAULT name means the string 'name', except for CURRENT_TIME and friends.
-                        (None, [Tok::Id(s, _)]) if !s.to_ascii_lowercase().starts_with("current_") => {
-                            apply_affinity(Val::Text(Cow::Owned(enc.encode(s))), aff, enc)
-                        }
-                        _ => Default::Unknown,
-                    };
-                } else if c.kw("collate") {
-                    col.coll = Coll::from_name(c.next()?.name()?);
-                } else if c.kw("references") {
-                    c.references()?;
-                } else if c.at("generated") || c.at("as") {
-                    if c.kw("generated") {
-                        c.kw("always").then_some(())?;
-                    }
-                    c.kw("as").then_some(())?;
-                    generated.push(c.parens()?);
-                    col.generated = if c.kw("stored") { Generated::Stored } else { Generated::Virtual };
-                    c.kw("virtual");
-                } else {
-                    return None;
-                }
-            }
-            table.cols.push(col);
-        }
-        if names.is_empty() {
-            return None;
-        }
-
-        if without_rowid && let Some(a) = table.rowid_alias.take() {
-            raw.push(RawConstraint { key: vec![RawPart { col: Some(a), coll: None, desc: alias_desc }], primary: true });
         }
         for r in raw {
-            let key = table.resolve(r.key, desc_ok);
-            let same = |c: &&mut Constraint| {
-                c.key.len() == key.len()
-                    && c.key.iter().zip(&key).all(|(a, b)| a.col == b.col && a.coll == b.coll)
-            };
+            let key: Vec<KeyPart> = r.key.into_iter().map(|p| table.key_part(p, desc_ok)).collect();
             // An identical constraint reuses the existing index.
+            let same = |c: &&mut Constraint| c.key.len() == key.len() && c.key.iter().zip(&key).all(|(a, b)| a.same(b));
             match table.constraints.iter_mut().find(same) {
-                Some(c) => c.primary |= r.primary,
-                None => table.constraints.push(Constraint { key, primary: r.primary }),
+                Some(c) => {
+                    if r.conflict.is_some() && c.conflict.is_some() && r.conflict != c.conflict {
+                        return None;
+                    }
+                    c.conflict = c.conflict.or(r.conflict);
+                    c.primary |= r.primary;
+                }
+                None => table.constraints.push(Constraint { key, primary: r.primary, conflict: r.conflict }),
             }
         }
         if without_rowid {
             let pk = table.constraints.iter_mut().find(|c| c.primary)?;
             let mut out: Vec<KeyPart> = vec![];
             for k in pk.key.drain(..) {
-                if !out.iter().any(|o| o.col == k.col && o.coll == k.coll) {
+                if !out.iter().any(|o| o.same(&k)) {
                     out.push(k);
                 }
             }
             pk.key = out;
         }
-        if without_rowid || strict {
-            for c in pk_cols {
-                if Some(c) != table.rowid_alias {
-                    table.cols[c].not_null = true;
-                }
+        for c in b.pk_cols.into_iter().flatten() {
+            if table.cols[c].generated != Generated::No {
+                return None;
+            }
+            if (without_rowid || strict) && Some(c) != table.rowid_alias {
+                table.cols[c].not_null = true;
             }
         }
         table.place_columns();
-        if !checks.iter().chain(&generated).all(|t| plausible(t, &|n| table.col(n).is_some() || is_rowid(n))) {
-            return None;
-        }
         const STRICT_TYPES: [&str; 6] = ["INT", "INTEGER", "REAL", "TEXT", "BLOB", "ANY"];
         if strict && !table.cols.iter().all(|c| STRICT_TYPES.contains(&c.strict_type.as_str())) {
             return None;
         }
-        table.checks = checks.iter().map(|t| Pred::parse(t, &|n| table.info(n), enc)).collect();
+
+        let resolve = table.resolver(enc);
+        let checks: Option<Vec<Expr>> = b.checks.iter().map(|a| resolve(a, Place::Check)).collect();
+        let checks = checks?;
+        let generated: Option<Vec<Expr>> = b.generated.iter().map(|(_, a)| resolve(a, Place::Generated)).collect();
+        let generated = generated?;
+        drop(resolve);
+        let all = checks.iter().chain(&generated);
+        table.unknown_functions = all.filter_map(|e| e.unknown_function().map(str::to_string)).collect();
+        table.checks = checks;
+        for ((i, _), e) in b.generated.iter().zip(generated) {
+            if table.cols[*i].generated == Generated::Virtual {
+                table.cols[*i].expr = Some(e);
+            }
+        }
+        for i in 0..table.cols.len() {
+            table.cols[i].certain = table.depends(i, &mut vec![])?;
+        }
         Some(table)
     }
 
-    fn resolve(&self, raw: Vec<RawPart>, desc_ok: bool) -> Vec<KeyPart> {
-        raw.into_iter()
-            .map(|r| KeyPart {
-                coll: r.coll.unwrap_or_else(|| r.col.map_or(Coll::Binary, |c| self.cols[c].coll.clone())),
-                col: r.col,
-                desc: r.desc && desc_ok,
-            })
-            .collect()
+    /// Whether the value of a column can be computed. `None` if it depends on itself.
+    fn depends(&self, col: usize, path: &mut Vec<usize>) -> Option<bool> {
+        if path.contains(&col) {
+            return None;
+        }
+        let Some(e) = &self.cols[col].expr else { return Some(true) };
+        path.push(col);
+        let mut uses = vec![];
+        e.columns(&mut uses);
+        let mut ok = e.is_certain(&|_| true);
+        for u in uses {
+            ok &= self.depends(u, path)?;
+        }
+        path.pop();
+        Some(ok)
+    }
+
+    fn key_part(&self, p: RawPart, desc_ok: bool) -> KeyPart {
+        KeyPart {
+            key: Key::Col(p.col),
+            coll: p.coll.unwrap_or_else(|| self.cols[p.col].coll.clone()),
+            desc: p.desc && desc_ok,
+        }
     }
 
     /// WITHOUT ROWID records start with the primary key; others are in declaration order.
@@ -537,7 +603,7 @@ impl Table {
         {
             // A column listed twice, with different collations, is also stored twice.
             for (i, k) in pk.key.iter().enumerate() {
-                if let Some(c) = k.col {
+                if let Some(c) = k.col() {
                     self.cols[c].stored.get_or_insert(i);
                 }
             }
@@ -553,35 +619,37 @@ impl Table {
 
     /// Parses CREATE INDEX for an index on this table.
     pub fn index(&self, sql: &str, enc: Encoding, desc_ok: bool) -> Option<Index> {
-        let t = tokenize(sql)?;
-        let mut c = Cur { t: &t, i: 0 };
-        if !c.kw("create") {
-            return None;
-        }
+        let t = tokenize(sql);
+        sql.get(..2).filter(|s| s.eq_ignore_ascii_case("cr"))?;
+        let mut c = Cur::new(&t);
+        c.need(&["create"])?;
         let unique = c.kw("unique");
-        c.kw("index").then_some(())?;
-        let mut name = c.next()?.name()?;
-        while !c.kw("on") {
-            // IF NOT EXISTS, or a schema prefix.
-            name = c.next()?.name().unwrap_or(name);
+        c.need(&["index"])?;
+        if_not_exists(&mut c)?;
+        let name = c.name()?.to_string();
+        c.need(&["on"])?;
+        let on = c.name()?.to_string();
+        c.need_sym("(")?;
+        let list = sort_list(&mut c)?;
+        c.need_sym(")")?;
+        let resolve = self.resolver(enc);
+        let filter = if c.kw("where") { Some(resolve(&Ast::parse(&mut c)?, Place::PartialIndex)?) } else { None };
+        c.end()?;
+        let mut key = vec![];
+        for (e, desc) in list {
+            let (e, coll) = e.key_part();
+            let coll = coll.map(Coll::from_name);
+            // A lone string stands for a column here, never for its text.
+            let expr = match e {
+                Ast::Str(n) => Ast::Name(n.clone(), Quote::Other),
+                e => e.clone(),
+            };
+            key.push(match resolve(&expr, Place::IndexKey)? {
+                Expr::Col(col) => self.key_part(RawPart { col, coll, desc }, desc_ok),
+                e => KeyPart { key: Key::Expr(e), coll: coll.unwrap_or(Coll::Binary), desc: desc && desc_ok },
+            });
         }
-        let on = c.next()?.name()?;
-        let names: Vec<String> = self.cols.iter().map(|c| c.name.clone()).collect();
-        let key = self.resolve(key_parts(c.parens()?, &names)?, desc_ok);
-        let filter = if c.kw("where") {
-            match Pred::parse(&t[c.i..], &|n| self.info(n), enc) {
-                Some(p) => Filter::Where(p),
-                None => {
-                    plausible(&t[c.i..], &|n| self.col(n).is_some()).then_some(())?;
-                    Filter::Unsupported
-                }
-            }
-        } else if c.peek().is_none() {
-            Filter::All
-        } else {
-            return None;
-        };
-        Some(Index { name: name.to_string(), table: on.to_string(), key, unique, filter })
+        Some(Index { name, table: on, key, unique, filter })
     }
 }
 
@@ -609,7 +677,7 @@ mod tests {
         assert!(t.cols[1].not_null && !t.cols[2].not_null);
         assert_eq!(t.constraints.len(), 1);
         assert_eq!(t.constraints[0].key[1].coll, Coll::Rtrim);
-        assert!(t.checks[0].is_some());
+        assert_eq!(t.checks.len(), 1);
     }
 
     #[test]
@@ -643,10 +711,8 @@ mod tests {
         let t = table("CREATE TABLE t(a, b TEXT, v AS (a+1))");
         let ix = |s| t.index(s, Encoding::Utf8, true).unwrap();
         let i = ix("CREATE UNIQUE INDEX i ON t(b COLLATE NOCASE DESC, (a), lower(b), v) WHERE a IS NOT NULL");
-        assert!(i.unique && matches!(i.filter, Filter::Where(_)));
-        assert_eq!(i.key.iter().map(|k| k.col).collect::<Vec<_>>(), [Some(1), Some(0), None, Some(2)]);
+        assert!(i.unique && i.filter.is_some());
+        assert_eq!(i.key.iter().map(|k| k.col()).collect::<Vec<_>>(), [Some(1), Some(0), None, Some(2)]);
         assert!(i.key[0].desc && i.key[0].coll == Coll::NoCase);
-        assert!(matches!(ix("CREATE INDEX i ON t(a) WHERE a % 2").filter, Filter::Unsupported));
-        assert!(matches!(ix("CREATE INDEX i ON t(a) WHERE v > 1").filter, Filter::Unsupported));
     }
 }

@@ -3,9 +3,10 @@ name = "sqlite-parcheck"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Multi-core integrity checker for SQLite database files"
+description = "Fast, multi-core integrity checker for SQLite databases: a parallel PRAGMA integrity_check, in safe Rust"
 license = "MIT"
-keywords = ["sqlite", "integrity", "parallel", "corruption"]
+repository = "https://github.com/EthernalFire58/sqlite-parcheck"
+keywords = ["sqlite", "integrity-check", "corruption", "parallel", "database"]
 categories = ["command-line-utilities", "database"]
 
 [lints.rust]
@@ -17,6 +18,13 @@ rayon = "1.12"
 [dev-dependencies]
 # Only used by the tests, as the reference implementation to compare against.
 rusqlite = { version = "0.44", features = ["bundled"] }
+
+# Quick to build, for cargo-mutants.
+[profile.mutants]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 16
 
 [profile.release]
 lto = true

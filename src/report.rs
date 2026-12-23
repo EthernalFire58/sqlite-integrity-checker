@@ -27,15 +27,33 @@ impl Report {
         }
     }
 
-    /// Something that could not be verified, as opposed to something wrong.
+    /// Something worth knowing that does not affect the verdict.
     pub fn note(&self, msg: String) {
         lock(&self.notes).insert(msg);
     }
 
+    /// Something that SQLite would check but this program could not.
+    pub fn unverified(&self, msg: String) {
+        self.incomplete.store(true, Relaxed);
+        self.note(msg);
+    }
+
     /// A definition that could not be read: damaged, or newer than this program.
     pub fn not_understood(&self, name: &str) {
-        self.incomplete.store(true, Relaxed);
-        self.note(format!("{name}: definition not understood; only the structure was checked"));
+        self.unverified(format!("{name}: definition not understood; only the structure was checked"));
+    }
+
+    /// SQLite itself could not check this without the application that defines the function.
+    pub fn unknown_function(&self, name: &str, function: &str) {
+        self.unverified(format!(
+            "{name}: uses {function}(), which is not a function of SQLite; not everything was checked"
+        ));
+    }
+
+    pub fn unknown_collation(&self, name: &str, collation: &str) {
+        self.unverified(format!(
+            "{name}: uses collation {collation}, which SQLite does not have; not everything was checked"
+        ));
     }
 
     pub fn is_incomplete(&self) -> bool {

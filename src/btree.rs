@@ -25,6 +25,7 @@ pub struct Order {
     pub fields: Option<usize>,
 }
 
+#[derive(Clone, Copy)]
 pub enum Kind<'a> {
     Rowid,
     Index(&'a Order),
@@ -311,7 +312,14 @@ impl<V: Visit> Walk<'_, V> {
     }
 
     /// Decodes the cell at `at`; returns the rowid and the end of the cell.
-    fn cell<'p>(&self, no: u32, data: &'p [u8], start: usize, leaf: bool, rec: &mut Vec<Val<'p>>) -> Result<(i64, usize), String> {
+    fn cell<'p>(
+        &self,
+        no: u32,
+        data: &'p [u8],
+        start: usize,
+        leaf: bool,
+        rec: &mut Vec<Val<'p>>,
+    ) -> Result<(i64, usize), String> {
         let short = "cell extends off the end of the page";
         let data = &data[..self.db.usable];
         let mut at = start + if leaf { 0 } else { 4 };
@@ -394,7 +402,8 @@ impl<V: Visit> Walk<'_, V> {
             kids.push(be32(p.data, start).unwrap_or(0));
             let end = if let Kind::Rowid = self.kind {
                 let mut at = start + 4;
-                let id = varint(&p.data[..u], &mut at).ok_or_else(|| format!("cell {i}: extends off the end of the page"))?;
+                let id = varint(&p.data[..u], &mut at)
+                    .ok_or_else(|| format!("cell {i}: extends off the end of the page"))?;
                 seps.push(Key::Rowid(id as i64));
                 at
             } else {

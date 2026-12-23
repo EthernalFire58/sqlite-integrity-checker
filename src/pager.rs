@@ -23,6 +23,7 @@ type Stamp = Vec<Option<(u64, Option<SystemTime>)>>;
 
 pub struct Db {
     file: File,
+    len: u64,
     wal: Option<(File, HashMap<u32, u64>)>,
     path: PathBuf,
     stamp: Stamp,
@@ -165,7 +166,8 @@ impl Db {
                 .into());
         }
         let wal = read_wal(path)?;
-        if meta.len() == 0 && wal.is_none() {
+        // Like SQLite, treat a single byte as nothing: some systems need it for locking.
+        if meta.len() <= 1 && wal.is_none() {
             return Ok(None);
         }
         let mut header = vec![0u8; 100];
@@ -194,13 +196,14 @@ impl Db {
         if wal.as_ref().is_some_and(|w| w.page_size != page_size) {
             return Err("write-ahead log and database disagree on the page size".into());
         }
-        let encoding = match be32(&header, 56) {
-            Some(0 | 1) => Encoding::Utf8,
-            Some(2) => Encoding::Utf16le,
-            Some(3) => Encoding::Utf16be,
-            _ => return Err("unknown text encoding in the header".into()),
+        // SQLite looks at two bits only.
+        let encoding = match header[59] & 3 {
+            2 => Encoding::Utf16le,
+            3 => Encoding::Utf16be,
+            _ => Encoding::Utf8,
         };
-        if be32(&header, 44).is_none_or(|n| n > 4) {
+        // One byte is what SQLite looks at.
+        if header[47] > 4 {
             return Err("unsupported schema format in the header".into());
         }
         let on_disk = match &wal {
@@ -217,6 +220,7 @@ impl Db {
         let slots = pages as usize + 1;
         Ok(Some(Db {
             file,
+            len: meta.len(),
             wal: wal.map(|w| (w.file, w.frames)),
             path: path.to_path_buf(),
             stamp,
@@ -237,6 +241,16 @@ impl Db {
     /// True if another process modified the database since `open`.
     pub fn changed(&self) -> bool {
         stamp(&self.path) != self.stamp
+    }
+
+    /// Whether indexes honour DESC, which the oldest format ignores.
+    pub fn descending(&self) -> bool {
+        self.header[47] >= 4
+    }
+
+    /// True if the file ends in the middle of a page.
+    pub fn cut_short(&self) -> bool {
+        self.len < u64::from(self.pages) * self.page_size as u64 && self.wal.is_none()
     }
 
     pub fn auto_vacuum(&self) -> bool {
@@ -261,7 +275,14 @@ impl Db {
         buf.resize(self.page_size * n as usize, 0);
         let in_wal = self.wal.as_ref().and_then(|(f, m)| m.get(&page).map(|&o| (f, o)));
         let (f, off) = in_wal.unwrap_or((&self.file, u64::from(page - 1) * self.page_size as u64));
-        read_at(f, buf, off).map_err(|e| format!("cannot read page {page}: {e}"))
+        // A partial last page is taken to continue with zeros; `cut_short` tells about it.
+        let here = if in_wal.is_none() && off < self.len && self.len - off < buf.len() as u64 {
+            (self.len - off) as usize
+        } else {
+            buf.len()
+        };
+        buf[here..].fill(0);
+        read_at(f, &mut buf[..here], off).map_err(|e| format!("cannot read page {page}: {e}"))
     }
 
     /// Records that a page is in use; each page may be used once.
