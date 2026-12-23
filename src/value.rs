@@ -244,16 +244,18 @@ fn long_varint(b: &[u8], at: &mut usize) -> Option<u64> {
 }
 
 /// Splits a record into its values. The outer lifetime is that of the page buffer.
+/// SQLite cannot find entries of an index if a number in their header is longer than necessary.
 #[allow(clippy::ptr_arg)] // Borrowed payloads must keep their own lifetime.
-pub fn decode_record<'a>(p: &Cow<'a, [u8]>, out: &mut Vec<Val<'a>>) -> Result<(), &'static str> {
+pub fn decode_record<'a>(p: &Cow<'a, [u8]>, index: bool, out: &mut Vec<Val<'a>>) -> Result<(), &'static str> {
     match p {
-        Cow::Borrowed(b) => decode(b, out, Cow::Borrowed),
-        Cow::Owned(b) => decode(b, out, |b| Cow::Owned(b.to_vec())),
+        Cow::Borrowed(b) => decode(b, index, out, Cow::Borrowed),
+        Cow::Owned(b) => decode(b, index, out, |b| Cow::Owned(b.to_vec())),
     }
 }
 
 fn decode<'p, 'a>(
     p: &'p [u8],
+    index: bool,
     out: &mut Vec<Val<'a>>,
     bytes: impl Fn(&'p [u8]) -> Cow<'a, [u8]>,
 ) -> Result<(), &'static str> {
@@ -262,8 +264,15 @@ fn decode<'p, 'a>(
     out.clear();
     let mut at = 0;
     let hdr = usize::try_from(varint(p, &mut at).ok_or(HDR)?).map_err(|_| HDR)?;
-    let (head, mut body) = p.split_at_checked(hdr).filter(|_| hdr >= at).ok_or(HDR)?;
+    let (head, mut body) = p.split_at_checked(hdr).filter(|_| hdr > at).ok_or(HDR)?;
+    let too_long = |at: usize| index && head.get(at) == Some(&0x80);
+    if too_long(0) {
+        return Err(HDR);
+    }
     while at < hdr {
+        if too_long(at) {
+            return Err(HDR);
+        }
         let t = varint(head, &mut at).ok_or(HDR)?;
         if t >= 12 {
             let len = usize::try_from((t - 12) / 2).map_err(|_| HDR)?;

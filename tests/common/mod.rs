@@ -325,6 +325,12 @@ pub fn build(name: &str, sql: &str, seed: u64, rows: usize) -> Temp {
 
 /// The verdicts on some variants of a file; counts those that are sound for both.
 pub fn compare(variants: &[(String, Vec<u8>)]) -> usize {
+    // SQLite overlooks these, although its documentation rules them out.
+    compare_except(variants, |errors| !errors.is_empty() && errors.iter().all(|e| e.contains("reserved serial type")))
+}
+
+/// The same, but some errors may be found that SQLite does not report.
+pub fn compare_except(variants: &[(String, Vec<u8>)], allowed: impl Fn(&[String]) -> bool + Sync) -> usize {
     let results: Vec<_> = variants
         .par_iter()
         .map(|(what, b)| {
@@ -333,9 +339,7 @@ pub fn compare(variants: &[(String, Vec<u8>)]) -> usize {
             let ours = sqlite_parcheck::check_file(&t.0).map(|o| (o.error_count == 0 && !o.incomplete, o.errors));
             let theirs = sqlite_verdict(&t.0);
             let ok = ours.as_ref().is_ok_and(|o| o.0);
-            // SQLite overlooks these, although its documentation rules them out.
-            let reserved = |e: &Vec<String>| !e.is_empty() && e.iter().all(|e| e.contains("reserved serial type"));
-            let stricter = ours.as_ref().is_ok_and(|o| !o.0 && reserved(&o.1));
+            let stricter = ours.as_ref().is_ok_and(|o| !o.0 && allowed(&o.1));
             let different = ok != (theirs == Ok(vec![])) && !stricter;
             (ok, different.then(|| format!("{what}: SQLite: {theirs:?}, here: {ours:?}")))
         })

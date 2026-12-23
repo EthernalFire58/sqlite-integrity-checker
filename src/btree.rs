@@ -333,7 +333,7 @@ impl<V: Visit> Walk<'_, V> {
             Kind::Index(_) => 0,
         };
         let p = self.payload(no, data, &mut at, len)?;
-        decode_record(&p, rec)?;
+        decode_record(&p, matches!(self.kind, Kind::Index(_)), rec)?;
         if let Kind::Index(o) = &self.kind
             && (rec.len() < o.parts.len() || o.fields.is_some_and(|n| n != rec.len()))
         {

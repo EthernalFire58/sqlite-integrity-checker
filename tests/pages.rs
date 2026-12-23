@@ -364,15 +364,21 @@ fn every_way(i: i64) -> Vec<Stored> {
 
 /// A leaf page with these cells, each a rowid (for tables) and the fields of a record.
 fn leaf(kind: u8, cells: &[(&[u8], &[&Stored])]) -> Vec<u8> {
+    let record = |fields: &[&Stored]| {
+        let mut r = vec![fields.len() as u8 + 1];
+        r.extend(fields.iter().map(|f| f.0));
+        fields.iter().for_each(|f| r.extend(&f.1));
+        r
+    };
+    leaf_of(kind, &cells.iter().map(|(id, fields)| (*id, record(fields))).collect::<Vec<_>>())
+}
+
+/// The same for any content.
+fn leaf_of(kind: u8, cells: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
     let mut p = vec![0; PAGE];
     let mut start = PAGE;
-    for (i, (rowid, fields)) in cells.iter().enumerate() {
-        let mut record = vec![fields.len() as u8 + 1];
-        record.extend(fields.iter().map(|f| f.0));
-        fields.iter().for_each(|f| record.extend(&f.1));
-        let mut cell = vec![record.len() as u8];
-        cell.extend(*rowid);
-        cell.extend(record);
+    for (i, (rowid, record)) in cells.iter().enumerate() {
+        let mut cell = [&[record.len() as u8], *rowid, record].concat();
         // SQLite never makes a cell shorter than 4 bytes.
         cell.resize(cell.len().max(4), 0);
         start -= cell.len();
@@ -489,4 +495,34 @@ fn stored_values_and_types() {
     let sound = compare(&variants);
     println!("{} variants, {sound} of them sound", variants.len());
     assert!(sound > 200 && sound < variants.len() * 3 / 4);
+}
+
+/// All records of up to four bytes that have meaning somewhere in a record.
+#[test]
+fn every_short_record() {
+    let bytes = [0, 1, 2, 3, 4, 5, 8, 9, 10, 13, 0x80, 0x81, 0xff];
+    let mut records: Vec<Vec<u8>> = vec![vec![]];
+    let mut from = 0;
+    for _ in 0..4 {
+        let to = records.len();
+        for i in from..to {
+            records.extend(bytes.map(|b| [&records[i][..], &[b]].concat()));
+        }
+        from = to;
+    }
+    let one = file(0, "CREATE TABLE t(a, b DEFAULT 5)");
+    let two = file(0, "CREATE TABLE t(a); CREATE INDEX i ON t(a)");
+    let three = file(0, "CREATE TABLE t(a PRIMARY KEY, b) WITHOUT ROWID");
+    let row = leaf(13, &[(&[1], &[&(9, vec![])])]);
+    let mut variants = vec![];
+    for r in records {
+        variants.push((format!("row {r:?}"), [&one[..PAGE], &leaf_of(13, &[(&[1], r.clone())])].concat()));
+        variants.push((format!("entry {r:?}"), [&two[..PAGE], &row, &leaf_of(10, &[(&[], r.clone())])].concat()));
+        variants.push((format!("WITHOUT ROWID {r:?}"), [&three[..PAGE], &leaf_of(10, &[(&[], r)])].concat()));
+    }
+    let sound = compare_except(&variants, |errors| {
+        errors.len() == 1 && (errors[0].contains("record") || errors[0].contains("wrong number of values"))
+    });
+    println!("{} variants, {sound} of them sound", variants.len());
+    assert!(sound > 50 && sound < variants.len() / 2);
 }

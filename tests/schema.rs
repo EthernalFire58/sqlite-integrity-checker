@@ -234,3 +234,113 @@ fn references() {
     println!("{} variants, {sound} of them sound", variants.len());
     assert!(sound > 100 && sound < variants.len() - 100);
 }
+
+/// Every kind of value in each column of the schema, for each kind of object.
+#[test]
+fn rows_of_the_schema() {
+    let base = "CREATE TABLE t(a UNIQUE, b); CREATE INDEX i ON t(b); CREATE VIEW v AS SELECT a FROM t; \
+                CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END; CREATE TABLE w(k PRIMARY KEY, b) WITHOUT ROWID; \
+                INSERT INTO t VALUES (1, 2), (3, 4); INSERT INTO w VALUES (1, 2);";
+    let names = ["t", "sqlite_autoindex_t_1", "i", "v", "g", "w"];
+    let mut values: Vec<String> = [
+        "NULL",
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "-1",
+        "99",
+        "4294967298",
+        "2.5",
+        "9e99",
+        "'2'",
+        "x'32'",
+        "''",
+        "' '",
+        "'table'",
+        "'TABLE'",
+        "'Table '",
+        "'index'",
+        "'INDEX'",
+        "'view'",
+        "'trigger'",
+        "'T'",
+        "'W'",
+        "'I'",
+        "'other'",
+        "'sqlite_autoindex_t_2'",
+        "'sqlite_autoindex_T_1'",
+        "'sqlite_autoindex_t_01'",
+        "'sqlite_autoindex_t_1x'",
+        "'sqlite_autoindex_w_1'",
+        "'sqlite_autoindex_'",
+        "'sqlite_stat1'",
+        "'sqlite_sequence'",
+        "'sqlite_x'",
+        "'sqlite_schema'",
+        "'sqlite_master'",
+        "x'74'",
+        "'t' || char(0)",
+        "sql || ';'",
+        "'  ' || sql",
+        "'/**/' || sql",
+        "upper(sql)",
+        "replace(sql, 'CREATE', 'create')",
+        "substr(sql, 2)",
+        "sql || 'x'",
+        "sql || char(0)",
+        "CAST(sql AS BLOB)",
+    ]
+    .map(String::from)
+    .to_vec();
+    values.extend(names.iter().map(|n| format!("'{n}'")));
+    let columns = ["type", "name", "tbl_name", "rootpage", "sql"];
+    let mut changes: Vec<String> = vec![];
+    for name in names {
+        for (i, col) in columns.iter().enumerate() {
+            for v in &values {
+                changes.push(format!("UPDATE sqlite_schema SET {col} = {v} WHERE name = '{name}'"));
+                // Two columns at once, where that is most likely to make sense.
+                for (other, w) in [
+                    (1, "'t'"),
+                    (1, "'new'"),
+                    (2, "'t'"),
+                    (2, "'v'"),
+                    (2, "'w'"),
+                    (3, "0"),
+                    (3, "2"),
+                    (4, "NULL"),
+                    (4, "''"),
+                ] {
+                    if other != i {
+                        let other = columns[other];
+                        changes
+                            .push(format!("UPDATE sqlite_schema SET {col} = {v}, {other} = {w} WHERE name = '{name}'"));
+                    }
+                }
+            }
+        }
+        changes.push(format!("DELETE FROM sqlite_schema WHERE name = '{name}'"));
+        for other in names {
+            for cols in [
+                "type, name, tbl_name, rootpage, sql",
+                "type, name, tbl_name, 0, sql",
+                "type, name || 1, tbl_name, 0, sql",
+                "type, name || 1, tbl_name, rootpage, sql",
+                "type, name, tbl_name, rootpage, NULL",
+            ] {
+                changes
+                    .push(format!("INSERT INTO sqlite_schema SELECT {cols} FROM sqlite_schema WHERE name = '{name}'"));
+                changes.push(format!("INSERT INTO sqlite_schema SELECT {cols} FROM sqlite_schema WHERE name = '{name}'; DELETE FROM sqlite_schema WHERE name = '{other}'"));
+            }
+        }
+    }
+    let variants: Vec<_> = changes.into_iter().map(|c| (c.clone(), file(&format!("{base} {c}")))).collect();
+    // SQLite ignores many of these, such as rows of an unknown type, but it never writes them.
+    let sound = compare_except(&variants, |errors| !errors.is_empty());
+    println!("{} variants, {sound} of them sound", variants.len());
+    assert!(sound > 100 && sound < variants.len() / 2);
+}
