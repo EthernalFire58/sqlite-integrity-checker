@@ -4,6 +4,7 @@
 //! damaged definition is refused where SQLite refuses it. [`Expr::eval`] computes only what
 //! is certain to be what SQLite computes; anything else is [`Unsure`], and is reported as such.
 
+use crate::func;
 use crate::like;
 use crate::query;
 use crate::sql::{Cur, Quote, Tok};
@@ -662,6 +663,22 @@ pub enum Func {
     Substr,
     Like,
     Glob,
+    Trim,
+    TrimStart,
+    TrimEnd,
+    Replace,
+    Instr,
+    Round,
+    Min,
+    Max,
+    Hex,
+    Sign,
+    JsonValid,
+    JsonExtract,
+    /// `->>`
+    JsonValue,
+    /// `->`
+    JsonPart,
     /// `likely(x)` and the like: x, but without its collation.
     Same,
     /// Not computed here, and SQLite may stop with an error.
@@ -716,8 +733,8 @@ const FUNCTIONS: &str = "-> 2 2 ->> 2 2 abs 1 1 acos 1 1 acosh 1 1 asin 1 1 asin
 
 /// Functions that may stop with an error instead of a result, besides those of JSON: for dates, because
 /// 'now' is forbidden here.
-const RAISING: &str = "-> ->> zeroblob unistr match date time datetime julianday unixepoch strftime timediff printf \
-    format replace";
+const RAISING: &str = "zeroblob unistr match date time datetime julianday unixepoch strftime timediff printf \
+    format";
 
 /// Whether SQLite accepts the call; `None` if it has no such function.
 fn call_allowed(name: &str, args: usize, place: Place) -> Option<bool> {
@@ -855,6 +872,20 @@ impl Ast {
                         }
                         return Some(Expr::Case(None, arms, other));
                     }
+                    "trim" => Func::Trim,
+                    "ltrim" => Func::TrimStart,
+                    "rtrim" => Func::TrimEnd,
+                    "replace" => Func::Replace,
+                    "instr" => Func::Instr,
+                    "round" => Func::Round,
+                    "min" => Func::Min,
+                    "max" => Func::Max,
+                    "hex" => Func::Hex,
+                    "sign" => Func::Sign,
+                    "json_valid" if list.len() == 1 => Func::JsonValid,
+                    "json_extract" if list.len() == 2 => Func::JsonExtract,
+                    "->>" => Func::JsonValue,
+                    "->" => Func::JsonPart,
                     f if f.starts_with("json") || RAISING.split(' ').any(|r| r == f) => Func::Raises,
                     _ => return Some(Expr::Opaque(None, list)),
                 };
@@ -983,7 +1014,7 @@ const DUG_OUT: &str = "";
 const ROW_VALUE: &str = "";
 
 /// For what depends on no row.
-struct NoRow;
+pub struct NoRow;
 
 impl Row for NoRow {
     fn col(&self, _: usize) -> Result<Val<'_>, Unsure> {
@@ -1064,7 +1095,7 @@ fn skip_spaces(t: &[u8]) -> &[u8] {
 
 /// Whether text could mean infinity, which only new versions of SQLite know, and only in some places.
 /// In UTF-16, some characters end it.
-fn is_inf(t: &[u8]) -> bool {
+pub fn is_inf(t: &[u8]) -> bool {
     let t = skip_spaces(t);
     let t = t.strip_prefix(b"+").or(t.strip_prefix(b"-")).unwrap_or(t);
     let (word, rest) = t.split_at(t.len().min(3));
@@ -1072,7 +1103,7 @@ fn is_inf(t: &[u8]) -> bool {
 }
 
 /// The number that a value counts as in arithmetic.
-fn numeric<'a>(v: Val<'a>, enc: Encoding) -> Result<Val<'a>, Unsure> {
+pub fn numeric<'a>(v: Val<'a>, enc: Encoding) -> Result<Val<'a>, Unsure> {
     let (Val::Text(t) | Val::Blob(t)) = &v else { return Ok(v) };
     // Text that is not entirely a number has a value too, but versions of SQLite disagree on it.
     let t = enc.decode(t);
@@ -1177,7 +1208,7 @@ impl Rule {
     }
 }
 
-fn apply(v: &Val, a: Option<Affinity>, enc: Encoding) -> Result<Val<'static>, Unsure> {
+pub fn apply(v: &Val, a: Option<Affinity>, enc: Encoding) -> Result<Val<'static>, Unsure> {
     apply_affinity(v.borrow(), a.unwrap_or(Affinity::Blob), enc).map(Val::into_owned)
 }
 
@@ -1203,9 +1234,11 @@ impl Expr {
 
     /// Whether SQLite could stop with an error instead of a value.
     pub fn may_fail(&self) -> bool {
-        use Func::{Abs, Glob, Like, Raises};
+        use Func::{Abs, Glob, Hex, JsonExtract, JsonPart, JsonValue, Like, Raises, Replace};
         match self {
             Expr::Opaque(Some(_), _) | Expr::Call(Abs | Glob | Like | Raises, ..) => true,
+            // For what is too long, or no JSON.
+            Expr::Call(Hex | Replace | JsonExtract | JsonPart | JsonValue, ..) => true,
             // The most common ones, as this is asked for every row.
             Expr::Val(_) | Expr::Col(_) => false,
             Expr::Un(_, a) | Expr::IsNull(a) => a.may_fail(),
@@ -1218,10 +1251,12 @@ impl Expr {
     /// computes what is constant beforehand.
     pub fn always_fails(&self, enc: Encoding) -> bool {
         let varies = |e: &Expr| matches!(e, Expr::Col(_) | Expr::Rowid);
-        self.any(&|e| match e {
-            Expr::Opaque(Some(f), _) if f == ROW_VALUE => true,
-            e => e.may_fail() && !e.any(&varies) && e.eval(&NoRow, enc).is_err(),
-        })
+        self.any(&|e| e.may_fail() && !e.any(&varies) && e.eval(&NoRow, enc).is_err())
+    }
+
+    /// Whether there is a row value where SQLite wants a single one. It only refuses that when it is about to use it.
+    pub fn misuses_rows(&self) -> bool {
+        self.any(&|e| matches!(e, Expr::Opaque(Some(f), _) if f == ROW_VALUE))
     }
 
     /// The height of the tree, and how many nodes it has.
@@ -1248,7 +1283,7 @@ impl Expr {
             Expr::Cmp(.., r) | Expr::In(.., r) => vec![&r.coll],
             Expr::Between(_, a, b) => vec![&a.coll, &b.coll],
             Expr::Case(Some(_), arms, _) => arms.iter().map(|(_, _, r)| &r.coll).collect(),
-            Expr::Call(Func::NullIf, _, c) => vec![c],
+            Expr::Call(Func::NullIf | Func::Min | Func::Max, _, c) => vec![c],
             _ => vec![],
         }
     }
@@ -1378,7 +1413,13 @@ impl Expr {
                 if *f == Func::Substr { substr(&args?, enc)? } else { matches(*f, &args?, enc)? }
             }
             Expr::Call(Func::Same, args, _) => args[0].eval(row, enc)?,
-            Expr::Call(f, args, _) => call(*f, args[0].eval(row, enc)?, enc)?,
+            Expr::Call(f @ (Func::Lower | Func::Upper | Func::Length | Func::Abs | Func::TypeOf), args, _) => {
+                call(*f, args[0].eval(row, enc)?, enc)?
+            }
+            Expr::Call(f, args, coll) => {
+                let args: Result<Vec<_>, _> = args.iter().map(|a| a.eval(row, enc)).collect();
+                func::call(*f, &args?, coll, enc)?
+            }
         })
     }
 }
@@ -1425,12 +1466,7 @@ fn matches(f: Func, args: &[Val], enc: Encoding) -> Result<Val<'static>, Unsure>
     let mut text = vec![];
     for a in args {
         // Some builds never match blobs.
-        let Val::Text(t) = apply(a, Some(Affinity::Text), enc)? else { return Err(Unsure) };
-        let t = String::from_utf8(enc.decode(&t).into_owned()).map_err(|_| Unsure)?;
-        if t.contains(['\0', '\u{fffe}', '\u{ffff}']) {
-            return Err(Unsure);
-        }
-        text.push(t);
+        text.push(func::plain(a, enc)?);
     }
     let escape = match text.get(2).map(|t| (t.chars().next(), t.chars().count())) {
         None => None,
@@ -1448,9 +1484,10 @@ fn substr(args: &[Val], enc: Encoding) -> Result<Val<'static>, Unsure> {
     if args.iter().any(Val::is_null) {
         return Ok(Val::Null);
     }
+    // Up to 3.46, only the lower 32 bits counted.
     let limit = |v: Option<&Val>| match v {
-        None => Ok(i64::MAX),
-        Some(Val::Int(i)) => Ok(*i),
+        None => Ok(i64::from(i32::MAX)),
+        Some(Val::Int(i)) if i32::try_from(*i).is_ok() => Ok(*i),
         _ => Err(Unsure),
     };
     // Some builds count from 0 as if it were 1.
@@ -1469,6 +1506,8 @@ fn substr(args: &[Val], enc: Encoding) -> Result<Val<'static>, Unsure> {
         return Err(Unsure);
     }
     let len = match (&args[0], &text) {
+        // Up to 3.50, this was NULL.
+        (Val::Blob(b), _) if b.is_empty() => return Err(Unsure),
         (Val::Blob(b), _) => b.len(),
         (_, t) => t.as_ref().map_or(0, |t| t.chars().count()),
     };
@@ -1729,7 +1768,7 @@ mod tests {
             let e = resolve(sql, Place::Check).expect(sql);
             assert_eq!(e.eval(&R, Encoding::Utf8).unwrap().display(Encoding::Utf8), want, "{sql}");
         }
-        for sql in ["'1abc' / 1", "hex(t)", "1.5 || 'x'", "x'61' LIKE 'a%'"] {
+        for sql in ["'1abc' / 1", "unhex(t)", "1.5 || 'x'", "x'61' LIKE 'a%'"] {
             assert!(resolve(sql, Place::Check).expect(sql).eval(&R, Encoding::Utf8).is_err(), "{sql}");
         }
     }
@@ -1915,7 +1954,10 @@ mod tests {
                 (Ok(q), Some(e)) => (q, e),
                 // Only valid as a value, not where conditions are allowed.
                 (Ok(_), None)
-                    if sql.contains("max") || sql.contains("SELECT") || matches!(ast(sql), Some(a) if rare(&a)) =>
+                    if sql.contains("max")
+                        || sql.contains("min")
+                        || sql.contains("SELECT")
+                        || matches!(ast(sql), Some(a) if rare(&a)) =>
                 {
                     return;
                 }
@@ -2091,8 +2133,32 @@ mod tests {
                 }
                 _ => {
                     let f = [
-                        "lower", "upper", "length", "abs", "typeof", "ifnull", "coalesce", "nullif", "iif", "hex",
-                        "likely", "max", "substr", "substr", "like", "glob",
+                        "lower",
+                        "upper",
+                        "length",
+                        "abs",
+                        "typeof",
+                        "ifnull",
+                        "coalesce",
+                        "nullif",
+                        "iif",
+                        "hex",
+                        "likely",
+                        "max",
+                        "substr",
+                        "substr",
+                        "like",
+                        "glob",
+                        "min",
+                        "trim",
+                        "ltrim",
+                        "rtrim",
+                        "replace",
+                        "instr",
+                        "round",
+                        "sign",
+                        "json_valid",
+                        "json_extract",
                     ];
                     put(f[r(f.len())]);
                     out.push("(".into());
@@ -2245,10 +2311,10 @@ mod tests {
             ("coalesce(NULL, @, #)", 234, 234),
             ("@ LIKE #", 2823, 2823),
             ("@ GLOB #", 2823, 2823),
-            ("substr(@, #)", 5898, 5898),
-            ("substr('abcdef', @, #)", 7268, 7268),
-            ("substring(x'616263', @, #)", 7268, 7268),
-            ("substr(@, 2, #)", 5390, 5390),
+            ("substr(@, #)", 6396, 6396),
+            ("substr('abcdef', @, #)", 7628, 7628),
+            ("substring(x'616263', @, #)", 7628, 7628),
+            ("substr(@, 2, #)", 5902, 5902),
             ("CASE @ WHEN # THEN 1 ELSE 0 END", 507, 507),
             ("@ IN (#, 5)", 489, 489),
             ("@ NOT BETWEEN # AND 7", 507, 507),
@@ -2368,7 +2434,7 @@ mod tests {
             }
             let d = depth - 1;
             let a = make(r, d);
-            match r(19) {
+            match r(22) {
                 0..=6 => format!("({a}) {} ({})", BIN[r(BIN.len())], make(r, d)),
                 7 => format!("{} {} {}", MORE[r(MORE.len())], BIN[r(BIN.len())], MORE[r(MORE.len())]),
                 8 => format!("{}({a})", ["-", "+", "~", "NOT "][r(4)]),
@@ -2386,6 +2452,16 @@ mod tests {
                     ["1", "2", "-2", "1, 2", "-2, 1", "3, -2", "2, 100", "-9, 8", "-1, -1"][r(9)]
                 ),
                 16 => format!("({a}) IS likely(TRUE) COLLATE nocase"),
+                17 => format!(
+                    "{}({a})",
+                    ["trim", "ltrim", "rtrim", "hex", "round", "sign", "json_valid", "abs", "length", "typeof"][r(10)]
+                ),
+                18 => format!(
+                    "{}({a}, {})",
+                    ["trim", "ltrim", "rtrim", "instr", "round", "min", "max", "min", "max", "nullif"][r(10)],
+                    make(r, d)
+                ),
+                19 => format!("replace({a}, {}, {})", make(r, d), make(r, d)),
                 _ => format!("{}({a})", ["lower", "upper", "length", "abs", "abs", "typeof", "likely"][r(7)]),
             }
         }

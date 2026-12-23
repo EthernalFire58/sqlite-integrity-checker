@@ -1,5 +1,6 @@
 //! Read-only page access to a database file, including committed WAL content.
 
+use crate::lock;
 use crate::value::{Encoding, be16, be32};
 use std::collections::HashMap;
 use std::fs::File;
@@ -19,14 +20,30 @@ pub enum PtrKind {
     Btree = 5,
 }
 
-type Stamp = Vec<Option<(u64, Option<SystemTime>)>>;
+type Stamp = Option<(u64, Option<SystemTime>)>;
+
+/// The write-ahead log, up to its last commit when it was opened.
+struct Log {
+    file: File,
+    /// It changes when the log starts anew. Until then, others only add to it.
+    start: [u8; 32],
+    /// Where the latest version of each page is.
+    frames: HashMap<u32, u64>,
+}
 
 pub struct Db {
     file: File,
     len: u64,
-    wal: Option<(File, HashMap<u32, u64>)>,
+    wal: Option<Log>,
     path: PathBuf,
-    stamp: Stamp,
+    /// Of the database and its journal.
+    stamps: [Stamp; 2],
+    /// The first bytes of the file, which most changes change.
+    start: Vec<u8>,
+    /// Whether the locks of SQLite keep others from writing.
+    locked: bool,
+    /// Holds the locks of the log.
+    _index: Option<File>,
     /// How many pages the header promises, if the file has fewer.
     pub promised: Option<u32>,
     /// The first page that was read, but is neither in the log nor completely in the file.
@@ -86,11 +103,8 @@ fn sibling(p: &Path, suffix: &str) -> PathBuf {
     s.into()
 }
 
-fn stamp(p: &Path) -> Stamp {
-    [p.to_path_buf(), sibling(p, "-wal"), sibling(p, "-journal")]
-        .iter()
-        .map(|f| std::fs::metadata(f).ok().map(|m| (m.len(), m.modified().ok())))
-        .collect()
+fn stamps(p: &Path) -> [Stamp; 2] {
+    [p, &sibling(p, "-journal")].map(|f| std::fs::metadata(f).ok().map(|m| (m.len(), m.modified().ok())))
 }
 
 fn valid_page_size(n: usize) -> bool {
@@ -98,9 +112,8 @@ fn valid_page_size(n: usize) -> bool {
 }
 
 struct Wal {
-    file: File,
+    log: Log,
     page_size: usize,
-    frames: HashMap<u32, u64>,
     pages: u32,
 }
 
@@ -166,7 +179,7 @@ fn read_wal(path: &Path) -> Result<Option<Wal>, String> {
         return Ok(None);
     }
     frames.retain(|&p, _| p <= pages);
-    Ok(Some(Wal { file, page_size, frames, pages }))
+    Ok(Some(Wal { log: Log { file, start: hdr, frames }, page_size, pages }))
 }
 
 /// A journal with a valid header means a crashed transaction that SQLite would roll back.
@@ -180,20 +193,52 @@ fn has_hot_journal(path: &Path) -> Result<bool, String> {
     }
 }
 
+/// As many as there are, up to the size of the header.
+fn first_bytes(f: &File, len: u64) -> std::io::Result<Vec<u8>> {
+    let mut b = vec![0; len.min(100) as usize];
+    read_at(f, &mut b, 0)?;
+    Ok(b)
+}
+
 impl Db {
     /// `Ok(None)` for an empty file, which is a valid empty database.
-    pub fn open(path: &Path) -> Result<Option<Db>, String> {
+    pub fn open(path: &Path, locked: bool) -> Result<Option<Db>, String> {
         // The log and the journal are next to the file itself, not next to links to it. On Windows, SQLite
         // does not follow links.
         let path = &if cfg!(unix) { path.canonicalize().map_err(|e| e.to_string())? } else { path.to_path_buf() };
-        let stamp = stamp(path);
+        let mut stamps = stamps(path);
         // Before it is opened, as opening a pipe would wait for someone to write to it.
         if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
             return Err("not a regular file".into());
         }
         let file = File::open(path).map_err(|e| e.to_string())?;
+        let mut index = None;
+        if locked {
+            lock::shared(&file)?;
+            index = open_sibling(path, "-shm")?;
+            if let Some(f) = &index
+                && !lock::log(f)?
+            {
+                index = None;
+            }
+            stamps = self::stamps(path);
+        }
         let meta = file.metadata().map_err(|e| e.to_string())?;
-        if has_hot_journal(path)? {
+        let mut hot = has_hot_journal(path)?;
+        // Whoever is writing to the journal has not yet written to the database, and has to wait now.
+        for _ in 0..3 {
+            if !(hot && locked) {
+                break;
+            }
+            if lock::is_reserved(&file)? {
+                hot = false;
+            } else {
+                // Perhaps it was finished just now.
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                hot = has_hot_journal(path)?;
+            }
+        }
+        if hot {
             return Err("there is a rollback journal next to this file, probably of an unfinished transaction; \
                         open the database with SQLite once so that it can recover"
                 .into());
@@ -210,12 +255,13 @@ impl Db {
                 }
             };
         }
+        const SHORT: &str = "file is too short to be a database";
         let mut header = vec![0u8; 100];
-        match wal.as_ref().and_then(|w| w.frames.get(&1).map(|&o| (w, o))) {
-            Some((w, off)) => read_at(&w.file, &mut header, off),
-            None => read_at(&file, &mut header, 0),
+        let start = first_bytes(&file, meta.len()).map_err(|_| SHORT)?;
+        match wal.as_ref().and_then(|w| w.log.frames.get(&1).map(|&o| (w, o))) {
+            Some((w, off)) => read_at(&w.log.file, &mut header, off).map_err(|_| SHORT)?,
+            None => header.copy_from_slice(start.get(..100).ok_or(SHORT)?),
         }
-        .map_err(|_| "file is too short to be a database")?;
         if !header.starts_with(b"SQLite format 3\0") {
             return Err("not a SQLite database (or it is encrypted)".into());
         }
@@ -255,7 +301,8 @@ impl Db {
         let in_header = if in_header != 0 && field(24) == field(92) { in_header } else { on_disk };
         let pages = in_header.min(on_disk);
         // Each missing page takes memory here, and the number is easily damaged.
-        let there = (meta.len() / page_size as u64).saturating_add(wal.as_ref().map_or(0, |w| w.frames.len() as u64));
+        let there =
+            (meta.len() / page_size as u64).saturating_add(wal.as_ref().map_or(0, |w| w.log.frames.len() as u64));
         if u64::from(pages) > there.saturating_add(1 << 20) {
             return Err(format!("the write-ahead log says there are {pages} pages, but there are only {there}"));
         }
@@ -264,9 +311,12 @@ impl Db {
         Ok(Some(Db {
             file,
             len: meta.len(),
-            wal: wal.map(|w| (w.file, w.frames)),
+            wal: wal.map(|w| w.log),
             path: path.to_path_buf(),
-            stamp,
+            stamps,
+            start,
+            locked,
+            _index: index,
             promised: (in_header > pages).then_some(in_header),
             missing: AtomicU32::new(u32::MAX),
             page_size,
@@ -283,9 +333,15 @@ impl Db {
         be32(&self.header, at).unwrap_or(0)
     }
 
-    /// True if another process modified the database since `open`.
+    /// True if another process modified the database since `open`. What was added to the log since then makes no
+    /// difference, as nobody reads that here.
     pub fn changed(&self) -> bool {
-        stamp(&self.path) != self.stamp
+        let [file, journal] = stamps(&self.path);
+        let mut start = [0; 32];
+        file != self.stamps[0]
+            || !self.locked && journal != self.stamps[1]
+            || first_bytes(&self.file, self.len).ok().as_ref() != Some(&self.start)
+            || self.wal.as_ref().is_some_and(|w| read_at(&w.file, &mut start, 0).is_err() || start != w.start)
     }
 
     /// The first page that was needed, but is neither in the log nor completely in the file. SQLite does
@@ -319,7 +375,7 @@ impl Db {
         }
         debug_assert!(n == 1 || self.can_batch());
         buf.resize(self.page_size * n as usize, 0);
-        let in_wal = self.wal.as_ref().and_then(|(f, m)| m.get(&page).map(|&o| (f, o)));
+        let in_wal = self.wal.as_ref().and_then(|w| w.frames.get(&page).map(|&o| (&w.file, o)));
         let (f, off) = in_wal.unwrap_or((&self.file, u64::from(page - 1) * self.page_size as u64));
         let left = if in_wal.is_none() { self.len.saturating_sub(off) } else { u64::MAX };
         let here = usize::try_from(left).map_or(buf.len(), |n| n.min(buf.len()));
@@ -378,34 +434,295 @@ impl Db {
 mod tests {
     use super::*;
 
-    /// Whatever another program does to one of the files is noticed.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let dir = std::env::temp_dir().join(format!("parcheck-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Folder(dir)
+        }
+        fn db(&self) -> PathBuf {
+            self.0.join("a.db")
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Whatever another program does to the database or its journal is noticed.
     #[test]
     fn notices_changes() {
-        let dir = std::env::temp_dir().join(format!("parcheck-changes-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("a.db");
+        let dir = Folder::new("changes");
+        let path = dir.db();
         rusqlite::Connection::open(&path).unwrap().execute_batch("CREATE TABLE t(a)").unwrap();
         let bytes = std::fs::read(&path).unwrap();
-        for name in ["a.db", "a.db-wal", "a.db-journal"] {
-            let f = dir.join(name);
+        let open = || Db::open(&path, false).unwrap().unwrap();
+        let later = |f: &Path| {
+            let later = SystemTime::now() + std::time::Duration::from_secs(60);
+            File::options().write(true).open(f).unwrap().set_modified(later).unwrap();
+        };
+        for name in ["a.db", "a.db-journal"] {
+            let f = dir.0.join(name);
             // A new length.
-            let db = Db::open(&path).unwrap().unwrap();
+            let db = open();
             assert!(!db.changed());
             std::fs::write(&f, [&bytes[..], b"more"].concat()).unwrap();
             assert!(db.changed(), "{name}");
             // The same length, but a new time.
             std::fs::write(&f, &bytes).unwrap();
-            let db = Db::open(&path).unwrap().unwrap();
+            let db = open();
             assert!(!db.changed());
-            let later = SystemTime::now() + std::time::Duration::from_secs(60);
-            File::options().write(true).open(&f).unwrap().set_modified(later).unwrap();
+            later(&f);
             assert!(db.changed(), "{name}");
             if name != "a.db" {
-                let db = Db::open(&path).unwrap().unwrap();
+                let db = open();
                 std::fs::remove_file(&f).unwrap();
                 assert!(db.changed(), "{name}");
             }
         }
-        std::fs::remove_dir_all(&dir).unwrap();
+        // The same length and time, but another number of changes in the header.
+        let db = open();
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let mut other = bytes.clone();
+        other[27] ^= 1;
+        std::fs::write(&path, &other).unwrap();
+        File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        assert_eq!(stamps(&path), db.stamps);
+        assert!(db.changed());
+    }
+
+    /// Another program that uses SQLite. In the same process, some locks would have no effect.
+    struct Other(std::process::Child, std::io::BufReader<std::process::ChildStdout>);
+
+    impl Other {
+        fn new(db: &Path) -> Other {
+            use std::process::{Command, Stdio};
+            let mut c = Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "pager::tests::other_program", "--nocapture"]).env("OTHER_PROGRAM", db);
+            let mut c = c.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let out = std::io::BufReader::new(c.stdout.take().unwrap());
+            Other(c, out)
+        }
+
+        /// The first value of the result, "" if there is none, or the error.
+        fn run(&mut self, sql: &str) -> String {
+            use std::io::{BufRead, Write};
+            writeln!(self.0.stdin.as_mut().unwrap(), "{sql}").unwrap();
+            loop {
+                let mut line = String::new();
+                assert!(self.1.read_line(&mut line).unwrap() > 0, "it ended at {sql}");
+                // The test framework writes something, too.
+                if let Some((_, answer)) = line.split_once("answer: ") {
+                    return answer.trim_end().into();
+                }
+            }
+        }
+    }
+
+    impl Drop for Other {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Only does something if it is started by [`Other`].
+    #[test]
+    fn other_program() {
+        let Some(path) = std::env::var_os("OTHER_PROGRAM") else { return };
+        let c = rusqlite::Connection::open(path).unwrap();
+        c.busy_timeout(std::time::Duration::ZERO).unwrap();
+        for sql in std::io::stdin().lines() {
+            let result = c.prepare(&sql.unwrap()).and_then(|mut q| {
+                let mut rows = q.query([])?;
+                let first = rows.next()?.map(|r| r.get::<_, rusqlite::types::Value>(0)).transpose()?;
+                while rows.next()?.is_some() {}
+                Ok(first)
+            });
+            println!(
+                "answer: {}",
+                match result {
+                    Ok(None) => String::new(),
+                    Ok(Some(rusqlite::types::Value::Integer(i))) => i.to_string(),
+                    Ok(Some(v)) => format!("{v:?}"),
+                    Err(e) => e.to_string(),
+                }
+            );
+        }
+    }
+
+    const MANY: &str = "INSERT INTO t WITH n(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM n WHERE x < 5000) SELECT x, 'abc' || x FROM n";
+    const LOCKED: &str = "database is locked";
+
+    /// The number of rows, if everything is right.
+    fn rows(db: &Db) -> u64 {
+        let report = crate::report::Report::default();
+        let rows = crate::check::check(db, &report).rows;
+        let (_, errors, notes) = report.finish();
+        assert!(errors.is_empty() && notes.is_empty(), "{errors:?} {notes:?}");
+        rows
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn lock_without_log() {
+        let dir = Folder::new("lock");
+        let mut other = Other::new(&dir.db());
+        assert_eq!(other.run("CREATE TABLE t(a, b UNIQUE)"), "");
+        assert_eq!(other.run("INSERT INTO t VALUES (1, 'x')"), "");
+        // Without the lock, others can write, which is noticed.
+        let db = Db::open(&dir.db(), false).unwrap().unwrap();
+        assert_eq!(other.run("DELETE FROM t"), "");
+        assert!(db.changed());
+        drop(db);
+
+        let db = Db::open(&dir.db(), true).unwrap().unwrap();
+        for _ in 0..2 {
+            assert_eq!(other.run("SELECT count(*) FROM t"), "0");
+            assert_eq!(other.run(MANY), LOCKED);
+            assert_eq!(other.run("PRAGMA journal_mode = WAL"), LOCKED);
+        }
+        // This one remains in the journal, until it cannot go on.
+        assert_eq!(other.run("BEGIN IMMEDIATE"), "");
+        assert_eq!(other.run("INSERT INTO t VALUES (2, 'y')"), "");
+        assert_eq!(other.run("COMMIT"), LOCKED);
+        assert!(dir.0.join("a.db-journal").exists());
+        assert!(!db.changed() && rows(&db) == 0);
+        drop(db);
+        // It is waiting for its turn, so it comes first.
+        let e = Db::open(&dir.db(), true).err().unwrap();
+        assert_eq!(e, "another program has locked the database");
+        assert_eq!(other.run("COMMIT"), "");
+
+        // While someone writes a transaction, the database can be checked with the lock, but not without: the journal
+        // looks like that of a crashed program. Usually, SQLite completes its header later.
+        assert_eq!(other.run("PRAGMA synchronous = OFF"), "");
+        assert_eq!(other.run("BEGIN IMMEDIATE"), "");
+        assert_eq!(other.run("INSERT INTO t VALUES (3, 'z')"), "");
+        assert!(Db::open(&dir.db(), false).is_err_and(|e| e.contains("rollback journal")));
+        let db = Db::open(&dir.db(), true).unwrap().unwrap();
+        assert!(!db.changed() && rows(&db) == 1);
+        // What remains of an unfinished transaction is another matter.
+        let journal = std::fs::read(dir.0.join("a.db-journal")).unwrap();
+        let mut copy = std::fs::read(dir.db()).unwrap();
+        drop(db);
+        assert_eq!(other.run("COMMIT"), "");
+        assert_eq!(other.run("SELECT count(*) FROM t"), "2");
+        copy[27] ^= 1;
+        let left = Folder::new("left");
+        std::fs::write(left.db(), copy).unwrap();
+        std::fs::write(left.0.join("a.db-journal"), journal).unwrap();
+        assert!(Db::open(&left.db(), true).is_err_and(|e| e.contains("rollback journal")));
+
+        assert_eq!(other.run("BEGIN EXCLUSIVE"), "");
+        assert!(Db::open(&dir.db(), true).is_err_and(|e| e == "another program has locked the database"));
+    }
+
+    /// `prepare` is what others do at first, and `locked` whether the lock of the log is needed to have the same
+    /// rows until the end.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn with_log(name: &str, prepare: &[&str], change: &[&str]) -> [bool; 2] {
+        [false, true].map(|lock| {
+            let dir = Folder::new(&format!("{name}-{lock}"));
+            let (mut other, mut third) = (Other::new(&dir.db()), Other::new(&dir.db()));
+            assert!(other.run("PRAGMA journal_mode = WAL").contains("wal"));
+            assert_eq!(other.run("CREATE TABLE t(a, b UNIQUE)"), "");
+            assert_eq!(other.run("INSERT INTO t VALUES (1, 'x'), (2, 'y')"), "");
+            assert_eq!(third.run("SELECT count(*) FROM t"), "2");
+            prepare.iter().for_each(|sql| drop(other.run(sql)));
+            let before: u64 = third.run("SELECT count(*) FROM t").parse().unwrap();
+            let db = Db::open(&dir.db(), lock).unwrap().unwrap();
+            for sql in change {
+                assert_eq!(other.run(sql), "", "{sql} with lock: {lock}");
+            }
+            // Others have the new rows at once.
+            assert!(third.run("SELECT count(*) FROM t").parse::<u64>().unwrap() > before);
+            assert_eq!(other.run("PRAGMA wal_checkpoint(TRUNCATE)"), if lock { "1" } else { "0" });
+            let changed = db.changed();
+            if !changed {
+                assert_eq!(rows(&db), before);
+                assert!(!db.changed());
+            }
+            drop(db);
+            assert_eq!(other.run("PRAGMA wal_checkpoint(TRUNCATE)"), "0");
+            assert_eq!(other.run("PRAGMA integrity_check"), "Text(\"ok\")");
+            changed
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn lock_with_log() {
+        let more = "INSERT INTO t VALUES (3, 'z')";
+        assert_eq!(with_log("log", &[], &[more, MANY]), [true, false]);
+        // All of the log is in the database already, so the next one to write would start it anew.
+        assert_eq!(with_log("full", &["PRAGMA wal_checkpoint(FULL)"], &[MANY]), [true, false]);
+        assert_eq!(with_log("empty", &["PRAGMA wal_checkpoint(TRUNCATE)"], &[MANY]), [true, false]);
+    }
+
+    /// Without the lock, the log can start anew while the database file remains the same.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn new_and_longer_logs() {
+        let dir = Folder::new("anew");
+        let mut other = Other::new(&dir.db());
+        for sql in ["PRAGMA journal_mode = WAL", "PRAGMA wal_autocheckpoint = 0", "CREATE TABLE t(a, b UNIQUE)"] {
+            other.run(sql);
+        }
+        assert_eq!(other.run("INSERT INTO t VALUES (1, 'x')"), "");
+        // What is only added makes no difference.
+        let db = Db::open(&dir.db(), false).unwrap().unwrap();
+        assert_eq!(other.run(MANY), "");
+        assert!(!db.changed() && rows(&db) == 1);
+        drop(db);
+        assert_eq!(other.run("PRAGMA wal_checkpoint(FULL)"), "0");
+        let db = Db::open(&dir.db(), false).unwrap().unwrap();
+        assert_eq!(rows(&db), 5001);
+        assert_eq!(other.run("DELETE FROM t WHERE a < 100"), "");
+        assert_eq!(stamps(&dir.db()), db.stamps);
+        assert!(db.changed());
+    }
+
+    /// Nobody uses the log that is there, so that the next one must be able to clear its index.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn log_of_nobody() {
+        let dir = Folder::new("nobody");
+        let mut other = Other::new(&dir.db());
+        for sql in ["PRAGMA journal_mode = WAL", "CREATE TABLE t(a, b UNIQUE)", "INSERT INTO t VALUES (1, 'x')"] {
+            other.run(sql);
+        }
+        // As after a crash.
+        other.0.kill().unwrap();
+        other.0.wait().unwrap();
+        assert!(dir.0.join("a.db-shm").exists() && dir.0.join("a.db-wal").exists());
+        let db = Db::open(&dir.db(), true).unwrap().unwrap();
+        assert!(db._index.is_none());
+        let mut other = Other::new(&dir.db());
+        assert_eq!(other.run("INSERT INTO t VALUES (2, 'y')"), "");
+        assert_eq!(rows(&db), 1);
+        drop(db);
+        assert_eq!(other.run("SELECT count(*) FROM t"), "2");
+        // While someone uses it, all others can leave and come again.
+        let db = Db::open(&dir.db(), true).unwrap().unwrap();
+        assert!(db._index.is_some());
+        drop(other);
+        let mut other = Other::new(&dir.db());
+        assert_eq!(other.run("INSERT INTO t VALUES (3, 'z')"), "");
+        assert_eq!(other.run("SELECT count(*) FROM t"), "3");
+        assert!(!db.changed() && rows(&db) == 2);
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    #[test]
+    fn no_lock() {
+        let dir = Folder::new("none");
+        rusqlite::Connection::open(dir.db()).unwrap().execute_batch("CREATE TABLE t(a)").unwrap();
+        assert!(Db::open(&dir.db(), true).is_err_and(|e| e.contains("not supported")));
+        assert!(Db::open(&dir.db(), false).is_ok_and(|db| db.is_some_and(|db| !db.changed())));
     }
 }

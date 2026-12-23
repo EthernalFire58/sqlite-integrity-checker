@@ -443,11 +443,60 @@ fn decode<'p, 'a>(
     Ok(())
 }
 
-/// Whether every SQLite version converts this decimal number to the same float. Long ones
-/// are only approximated, in ways that have changed over time.
+/// Whether every version of SQLite converts this decimal number to the same float, which is the nearest one.
+///
+/// Some versions multiply or divide with 53 bits, others with 64 or more, and round the result to 53 bits. That makes
+/// no difference if all steps are exact, or if the number is not close to the middle between two floats. Measured
+/// with 13 versions from 3.26 to 3.55, they differ only up to 5 units of the 64th bit from there.
 pub fn portable_decimal(s: &str) -> bool {
+    const MARGIN: u64 = 8;
     let (mantissa, exp) = s.trim().split_once(['e', 'E']).unwrap_or((s.trim(), "0"));
-    mantissa.bytes().filter(u8::is_ascii_digit).count() <= 15 && exp.parse::<i32>().is_ok_and(|e| (-7..=7).contains(&e))
+    let Ok(exp) = exp.parse::<i32>() else { return false };
+    let (mut number, mut digits, mut behind, mut point) = (0u64, 0, 0, false);
+    for c in mantissa.bytes() {
+        match c {
+            b'0'..=b'9' if digits == 15 => return false,
+            b'0'..=b'9' => {
+                number = number * 10 + u64::from(c - b'0');
+                digits += 1;
+                behind += i32::from(point);
+            }
+            b'.' => point = true,
+            _ => {}
+        }
+    }
+    let mut exp = exp.saturating_sub(behind);
+    while number > 0 && number.is_multiple_of(10) {
+        number /= 10;
+        exp = exp.saturating_add(1);
+    }
+    // Larger powers of ten are no exact floats.
+    if !(-22..=22).contains(&exp) {
+        return false;
+    }
+    let power = 10u128.pow(exp.unsigned_abs());
+    if exp >= 0 {
+        // As an integer of 64 bits, or exact.
+        let value = u128::from(number) * power;
+        return value < 1 << 63 || value >> value.trailing_zeros() < 1 << 53;
+    }
+    if number == 0 {
+        return true;
+    }
+    // The first 64 bits of the quotient, which begins with a one.
+    let (mut rest, mut by, mut bits) = (u128::from(number), power, 0u64);
+    while rest >= 2 * by {
+        by *= 2;
+    }
+    while rest < by {
+        rest *= 2;
+    }
+    for _ in 0..64 {
+        let one = rest >= by;
+        bits = bits << 1 | u64::from(one);
+        rest = (rest - if one { by } else { 0 }) * 2;
+    }
+    (bits & 0x7ff).abs_diff(0x400) > MARGIN
 }
 
 /// Converts text to a number the way column affinity does, if it looks like one entirely.

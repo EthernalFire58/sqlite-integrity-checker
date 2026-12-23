@@ -75,7 +75,8 @@ fn verdicts() {
     let c = cut.0.to_str().unwrap();
     let (code, out, _) = run(&[c]);
     assert!(code == 2 && out.contains(": note: the file ends before the end of page "), "{out}");
-    assert_eq!(run(&["-a", "-q", c]), (0, String::new(), String::new()));
+    let (code, out, _) = run(&["-a", "-q", c]);
+    assert!(code == 2 && out.contains(": note: the file ends before the end of page "), "{out}");
 
     // The worst of several files counts, in any order.
     assert_eq!([run(&[g, b, g]).0, run(&[b, p]).0, run(&[p, b]).0], [1, 2, 2]);
@@ -83,10 +84,100 @@ fn verdicts() {
     assert!(code == 2 && err.starts_with("/no/such/file.db: cannot check: ") && out.contains(": ok"), "{out}{err}");
 }
 
+/// `--accept-notes` is for what cannot be checked here, not for what may be damaged.
+#[test]
+fn accepted_notes() {
+    let base = "PRAGMA writable_schema = ON; CREATE TABLE t(a); CREATE INDEX i ON t(a); CREATE VIEW v AS SELECT 1;
+        CREATE TRIGGER r AFTER INSERT ON t BEGIN SELECT 1; END; INSERT INTO t VALUES (1);";
+    let fts = "CREATE VIRTUAL TABLE f USING fts5(x);";
+    let change = |name: &str, sql: &str| {
+        let sql = sql.replace('\'', "''");
+        format!("{base} {fts} UPDATE sqlite_schema SET sql = '{sql}' WHERE name = '{name}';")
+    };
+    for (what, sql) in [
+        ("virtual table", format!("{base} {fts}")),
+        ("function", change("t", "CREATE TABLE t(a CHECK (mine(a)))")),
+        ("collation", change("i", "CREATE INDEX i ON t(a COLLATE mine)")),
+        ("value", change("t", "CREATE TABLE t(a CHECK (quote(a) <> 'x'))")),
+    ] {
+        let t = database("accepted", &sql);
+        let f = t.0.to_str().unwrap();
+        assert_eq!(run(&[f]).0, 2, "{what}");
+        let (code, out, _) = run(&["-a", f]);
+        assert!(code == 0 && out.contains("note: ") && out.contains("INCOMPLETE"), "{what}: {out}");
+        assert_eq!(run(&["-a", "-q", f]), (0, String::new(), String::new()), "{what}");
+    }
+    for (what, sql) in [
+        ("table", change("t", "CREATE TABLE t(a, b(((")),
+        ("no table", change("t", "")),
+        ("index", change("i", "CREATE INDEX i ON t(a")),
+        ("view", change("v", "CREATE VIEW v AS SELECT")),
+        ("trigger", change("r", "CREATE TRIGGER r AFTER INSERT ON t BEGIN SELECT 1;")),
+        ("row value", change("t", "CREATE TABLE t(a CHECK ((1, 2)))")),
+        ("virtual table", change("f", "CREATE VIRTUAL TABLE f USING m($a(b)")),
+    ] {
+        let t = database("refused", &sql);
+        assert!(!sqlite_verdict(&t.0).is_ok_and(|e| e.is_empty()), "{what}");
+        let f = t.0.to_str().unwrap();
+        for args in [&["-a", f][..], &["-a", "-q", f]] {
+            let (code, out, _) = run(args);
+            assert!(
+                code > 0 && (out.contains("CORRUPT") || out.contains("which --accept-notes does not")),
+                "{what}: {out}"
+            );
+        }
+    }
+}
+
+/// Another program writes all the time. With the lock, the result is reliable each time.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn busy_databases() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+    for mode in ["DELETE", "WAL"] {
+        let t = database("busy", &format!("PRAGMA journal_mode = {mode}; {TABLE}"));
+        let f = t.0.to_str().unwrap();
+        let (stop, written) = (AtomicBool::new(false), AtomicU32::new(0));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let c = Connection::open(&t.0).unwrap();
+                c.busy_timeout(std::time::Duration::from_secs(60)).unwrap();
+                c.execute_batch("PRAGMA synchronous = OFF; PRAGMA wal_autocheckpoint = 20").unwrap();
+                for i in 0.. {
+                    c.execute_batch(&format!(
+                        "BEGIN IMMEDIATE; DELETE FROM t WHERE a % 7 = {i} % 7;
+                         INSERT INTO t SELECT a + {i}, 'text' || b FROM t LIMIT 300; COMMIT"
+                    ))
+                    .unwrap();
+                    written.fetch_add(1, Relaxed);
+                    if stop.load(Relaxed) {
+                        break;
+                    }
+                }
+            });
+            let start = written.load(Relaxed);
+            for n in 0..40 {
+                let (code, out, err) = run(&["--lock", f]);
+                if code != 0 || !out.contains(": ok (1 tables, 1 indexes, ") {
+                    stop.store(true, Relaxed);
+                    panic!("{mode}, {n}: {code} {out}{err}");
+                }
+            }
+            stop.store(true, Relaxed);
+            let n = written.load(Relaxed) - start;
+            println!("{mode}: {n} transactions meanwhile");
+            assert!(n > 40, "{n}");
+        });
+        assert_eq!(sqlite_verdict(&t.0), Ok(vec![]));
+    }
+}
+
 #[test]
 fn options() {
     let (code, out, _) = run(&["--help"]);
-    assert!(code == 0 && out.contains("Usage: sqlite-parcheck") && out.contains("--accept-notes"));
+    assert!(
+        code == 0 && out.contains("Usage: sqlite-parcheck") && out.contains("--accept-notes") && out.contains("--lock")
+    );
     assert_eq!(run(&["-h"]).1, out);
     assert_eq!(run(&["-V"]), (0, format!("sqlite-parcheck {}\n", env!("CARGO_PKG_VERSION")), String::new()));
     assert_eq!(run(&["--version"]).0, 0);
@@ -102,7 +193,23 @@ fn options() {
         assert!(code == 2 && err.contains(why), "{args:?}: {err}");
     }
     // After "--", everything is a file.
-    let names = ["-h", "--help", "-V", "--version", "-a", "-q", "-j", "--threads", "-m", "-j2", "-m2", "-x", "--"];
+    let names = [
+        "-h",
+        "--help",
+        "-V",
+        "--version",
+        "-a",
+        "-q",
+        "-j",
+        "--threads",
+        "-m",
+        "-l",
+        "--lock",
+        "-j2",
+        "-m2",
+        "-x",
+        "--",
+    ];
     let (code, out, err) = run(&[&["--"][..], &names].concat());
     assert!(code == 2 && out.is_empty(), "{out}");
     let files: Vec<_> = err.lines().map(|l| l.split_once(": cannot check: ").unwrap().0).collect();

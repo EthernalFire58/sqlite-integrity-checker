@@ -466,7 +466,7 @@ fn chains_of_columns() {
         (18, "@ + @"),
         (60, "@ + @"),
         (500, "@ + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1"),
-        (5, "hex(@)"),
+        (5, "quote(@)"),
     ] {
         for index in ["", "; CREATE INDEX i ON t(c1)"] {
             let t = Temp::new("chain");
@@ -489,7 +489,7 @@ fn chains_of_columns() {
     }
     let certain = |n, step| results.iter().filter(|r| (r.0, r.1) == (n, step)).all(|r| !r.2);
     assert!(certain(5, "@ + 1") && certain(300, "@ + 1") && certain(10, "@ + @"), "{results:?}");
-    assert!(!certain(1001, "@") && !certain(60, "@ + @") && !certain(5, "hex(@)"), "{results:?}");
+    assert!(!certain(1001, "@") && !certain(60, "@ + @") && !certain(5, "quote(@)"), "{results:?}");
     assert!(time.elapsed().as_secs() < 60);
     // Columns that depend on themselves: SQLite does not look at them, and we do not know them.
     for (cols, known) in
@@ -538,7 +538,7 @@ fn uncertain_defaults() {
         seen[ours] += 1;
     }
     // Sound, damaged, and rounded numbers in STRICT tables, which are not computed here.
-    assert_eq!(seen, [164, 40, 36]);
+    assert_eq!(seen, [172, 42, 26]);
 }
 
 /// The columns of the schema have types as well, but SQLite never writes anything else there. So the
@@ -690,6 +690,20 @@ fn failing_expressions() {
         "1 BETWEEN 2 AND abs(@)",
         "typeof(abs(@))",
         "json('{bad')",
+        "json_extract(a, 'x')",
+        "json_extract('{\"x\": 1}', a)",
+        "'{bad' ->> 'x'",
+        "a ->> 0",
+        "json_valid(a)",
+        "json_valid('{bad')",
+        "min(a, abs(@))",
+        "max(a, 1, abs(a))",
+        "trim(abs(@))",
+        "instr(a, abs(@))",
+        "hex(abs(@)) || a",
+        "replace(a, 'x', abs(@))",
+        "round(abs(@)) + a",
+        "sign(abs(@)) OR a",
     ];
     let tables = [
         "b AS (@)",
@@ -876,7 +890,7 @@ fn defaults_of_added_columns() {
     println!("{} sound, {} damaged, {} not verified", count(Some(true)), count(Some(false)), count(None));
     assert!(seen.iter().all(|s| !s.1 || s.0 != Some(false)));
     // Those are numbers that are large, or that become text with a fraction: the result depends on the version.
-    assert_eq!(count(None), 27 * defaults.len());
+    assert_eq!(count(None), 17 * defaults.len());
     assert!(count(Some(true)) > 500 && count(Some(false)) > 4000);
 }
 
@@ -928,7 +942,7 @@ fn understood_definitions() {
 #[test]
 fn uncertain_columns() {
     for columns in
-        ["g AS (round(a, 1)), h AS (g)", "g AS (a), h AS (round(g, 1) + a)", "f AS (round(a)), g AS (f), h AS (a + g)"]
+        ["g AS (unicode(a)), h AS (g)", "g AS (a), h AS (unicode(g) + a)", "f AS (unicode(a)), g AS (f), h AS (a + g)"]
     {
         for index in ["(h)", "(a) WHERE h > 1", "(g, h) WHERE a > 1", "(a) WHERE h > 1 AND a < 3", "(a, h) WHERE g > 1"]
         {
@@ -938,6 +952,117 @@ fn uncertain_columns() {
             assert_eq!(verdict(&sql, &file(&sql)), None, "{sql}");
         }
     }
+}
+
+/// Every pair of expressions: the values are those of the first one, and the definition has the second one.
+#[test]
+fn computed_functions() {
+    let text = [
+        "trim(b)",
+        "ltrim(b)",
+        "rtrim(b, ' b')",
+        "trim(b, a)",
+        "replace(b, 'b', a)",
+        "replace(b, ' ', '')",
+        "instr(b, 'b')",
+        "instr(b, a)",
+        "hex(b)",
+        "hex(a)",
+        "max(b COLLATE NOCASE, 'X')",
+    ];
+    let number = [
+        "round(a)",
+        "round(a, 1)",
+        "round(b)",
+        "min(a, 2)",
+        "max(a, b)",
+        "min(b, 'c', a)",
+        "sign(a)",
+        "sign(b)",
+        "hex(b) < '7'",
+        "a < 1e10",
+        "a <= 1e10",
+        "a < 1e22",
+        "a > 2.5e8",
+    ];
+    let json = [
+        "json_extract(b, '$.x')",
+        "json_extract(b, '$.y')",
+        "json_extract(b, '$.y[1]')",
+        "json_extract(b, '$[2]')",
+        "json_extract(b, '$')",
+        "b ->> 'x'",
+        "b -> 'x'",
+        "b ->> '$.y[2]'",
+        "b -> 'y'",
+        "b -> 0",
+        "json_valid(b)",
+    ];
+    let fraction = &json[2];
+    let documents =
+        r#"(1, '{"x": 1, "y": [1, 2.5, "z"]}'), (2, '{"x": "1", "y": null}'), (3, '[1, 2, 3]'), (4, '7'), (5, '{}')"#;
+    let numbers = "(1, 'x'), (-2.5, x'6162'), (3, NULL), (NULL, 'b'), ('12', x''), (1e10, '7.5'), (0, '')";
+    let mixed = "(1, 'x'), (-2.5, ' ab '), (3, NULL), ('12', x'6162'), (1e10, ''), (0, 'É')";
+    let both = [&text[..], &number].concat();
+    // Only some values of the last one are computed here: blobs and numbers with a fraction as text are not.
+    let groups: [(&str, &[&str], bool); 4] = [
+        ("(1, 'x'), ('b', ' ab '), (3, NULL), (NULL, 'b,b'), ('12', '3bb12'), (7, ''), (0, 'É')", &text, true),
+        (numbers, &number, true),
+        (documents, &json, true),
+        (mixed, &both, false),
+    ];
+    let mut variants = vec![];
+    for (rows, exprs, certain) in groups {
+        for encoding in ["UTF-8", "UTF-16le"] {
+            for (first, second) in exprs.iter().flat_map(|e| exprs.iter().map(move |f| (e, f))) {
+                for (table, index) in [
+                    ("a, b", "(@)"),
+                    ("a, b", "(a) WHERE @"),
+                    ("a, b, g AS (@)", "(g, a)"),
+                    ("a, b, g TEXT AS (@)", "(g)"),
+                    ("a, b, g INT AS (@) STORED", "(a) WHERE g"),
+                ] {
+                    let sql = |e: &str| {
+                        [
+                            format!("CREATE TABLE t({})", table.replace('@', e)),
+                            format!("CREATE INDEX i ON t{}", index.replace('@', e)),
+                        ]
+                    };
+                    let [t, i] = sql(first);
+                    let [t2, i2] = sql(second).map(|s| s.replace('\'', "''"));
+                    variants.push((
+                        // A number with a fraction would become text here.
+                        certain && !(table.contains("TEXT") && (rows == numbers || [first, second].contains(&fraction))),
+                        first == second,
+                        format!(
+                            "PRAGMA encoding = '{encoding}'; {t}; {i}; INSERT INTO t(a, b) VALUES {rows};
+                             UPDATE sqlite_schema SET sql = '{t2}' WHERE name = 't'; UPDATE sqlite_schema SET sql = '{i2}' WHERE name = 'i'"
+                        ),
+                    ));
+                }
+                if first == second {
+                    // Rows that were there before the condition.
+                    let sql = format!("CREATE TABLE t(a, b, CHECK ({first}))").replace('\'', "''");
+                    variants.push((
+                        certain,
+                        false,
+                        format!(
+                            "PRAGMA encoding = '{encoding}'; CREATE TABLE t(a, b); INSERT INTO t VALUES {rows};
+                             UPDATE sqlite_schema SET sql = '{sql}'"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    let seen: Vec<_> =
+        variants.par_iter().map(|(certain, same, sql)| (*certain, *same, verdict(sql, &file(sql)), sql)).collect();
+    let count = |v| seen.iter().filter(|s| s.2 == v).count();
+    println!("{} sound, {} damaged, {} not verified", count(Some(true)), count(Some(false)), count(None));
+    let unsure: Vec<_> = seen.iter().filter(|s| s.0 && s.2.is_none()).map(|s| s.3).take(3).collect();
+    assert!(unsure.is_empty(), "{unsure:#?}");
+    assert!(seen.iter().all(|s| !s.1 || s.2 != Some(false)));
+    assert!(count(Some(true)) > 500 && count(Some(false)) > 3000);
 }
 
 /// Text in UTF-16 that ends in the middle of a character.

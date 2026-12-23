@@ -27,6 +27,7 @@ pub struct Report {
     errors: Mutex<BinaryHeap<String>>,
     notes: Mutex<BTreeSet<String>>,
     incomplete: AtomicBool,
+    suspicious: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -56,9 +57,15 @@ impl Report {
         self.note(msg);
     }
 
+    /// The same where it could well be because of damage. Nobody should accept that without a closer look.
+    pub fn suspicious(&self, msg: String) {
+        self.suspicious.store(true, Relaxed);
+        self.unverified(msg);
+    }
+
     /// A definition that could not be read: damaged, or newer than this program.
     pub fn not_understood(&self, name: &str) {
-        self.unverified(format!("{name}: definition not understood; only the structure was checked"));
+        self.suspicious(format!("{name}: definition not understood; only the structure was checked"));
     }
 
     /// SQLite itself could not check this without the application that defines the function.
@@ -76,6 +83,10 @@ impl Report {
 
     pub fn is_incomplete(&self) -> bool {
         self.incomplete.load(Relaxed)
+    }
+
+    pub fn is_suspicious(&self) -> bool {
+        self.suspicious.load(Relaxed)
     }
 
     pub fn finish(self) -> (u64, Vec<String>, Vec<String>) {
@@ -115,15 +126,17 @@ mod tests {
         let after = |f: fn(&Report)| {
             let r = Report::default();
             f(&r);
-            (r.is_incomplete(), r.finish().2.join(";"))
+            assert!(r.is_incomplete() || !r.is_suspicious());
+            (r.is_incomplete(), r.is_suspicious(), r.finish().2.join(";"))
         };
-        assert_eq!(after(|r| r.note("hm".into())), (false, "hm".into()));
-        assert_eq!(after(|r| r.unverified("hm".into())), (true, "hm".into()));
-        let (incomplete, text) = after(|r| r.unknown_function("t", "f"));
-        assert!(incomplete && text.starts_with("t: uses f(), "));
-        let (incomplete, text) = after(|r| r.unknown_collation("t", "c"));
-        assert!(incomplete && text.starts_with("t: uses collation c, "));
-        let (incomplete, text) = after(|r| r.not_understood("t"));
-        assert!(incomplete && text.starts_with("t: definition not understood"));
+        assert_eq!(after(|r| r.note("hm".into())), (false, false, "hm".into()));
+        assert_eq!(after(|r| r.unverified("hm".into())), (true, false, "hm".into()));
+        assert_eq!(after(|r| r.suspicious("hm".into())), (true, true, "hm".into()));
+        let (incomplete, suspicious, text) = after(|r| r.unknown_function("t", "f"));
+        assert!(incomplete && !suspicious && text.starts_with("t: uses f(), "));
+        let (incomplete, suspicious, text) = after(|r| r.unknown_collation("t", "c"));
+        assert!(incomplete && !suspicious && text.starts_with("t: uses collation c, "));
+        let (incomplete, suspicious, text) = after(|r| r.not_understood("t"));
+        assert!(incomplete && suspicious && text.starts_with("t: definition not understood"));
     }
 }

@@ -28,12 +28,12 @@ fn every_schema() {
 #[test]
 fn unknown_values() {
     let indexes = [
-        ("ON t(hex(a))", true),
-        ("ON t(hex(a), b)", true),
+        ("ON t(quote(a))", true),
+        ("ON t(quote(a), b)", true),
         ("ON t(b, json_array(a, b), c)", true),
-        ("ON t(lower(a), hex(b), c)", true),
-        ("ON t(b) WHERE hex(a) > '5'", true),
-        ("ON t(lower(a), b) WHERE hex(a) > '5'", true),
+        ("ON t(lower(a), quote(b), c)", true),
+        ("ON t(b) WHERE quote(a) > '5'", true),
+        ("ON t(lower(a), b) WHERE quote(a) > '5'", true),
         ("ON t(g)", true),
         ("ON t(h, b)", false),
         ("ON t(b, c)", false),
@@ -45,7 +45,7 @@ fn unknown_values() {
             Connection::open(&t.0)
                 .unwrap()
                 .execute_batch(&format!(
-                    "CREATE TABLE t({pk}, a TEXT, b INT, c REAL, g AS (hex(b)), h AS (quote(a)) STORED) {rowid};
+                    "CREATE TABLE t({pk}, a TEXT, b INT, c REAL, g AS (quote(b)), h AS (quote(a)) STORED) {rowid};
                      CREATE INDEX i {on};
                      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<500)
                        INSERT INTO t(id, a, b, c) SELECT i, char(60 + i % 60) || i, i * 7 % 100, i / 4.0 FROM n;"

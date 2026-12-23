@@ -630,7 +630,7 @@ impl Visit for SchemaVisit<'_> {
             self.0.error(|| format!("sqlite_schema: value of the wrong type in row {rowid}"));
         }
         if matches!(rec.get(3), Some(Val::Text(t)) if self.1.decode(t).contains(&0)) {
-            self.0.unverified("sqlite_schema: text with NUL characters was not verified".into());
+            self.0.suspicious("sqlite_schema: text with NUL characters was not verified".into());
         }
         let (mut kind, name, mut table) = (text(0), text(1), text(2));
         // Without a definition, only the name counts.
@@ -782,7 +782,7 @@ impl Checker<'_> {
         if let (None, Some(p)) = (self.db.promised, self.db.missing()) {
             // SQLite does the same, or reports an I/O error, depending on how it reads the page.
             self.report
-                .unverified(format!("the file ends before the end of page {p}; what is missing was taken to be zeros"));
+                .suspicious(format!("the file ends before the end of page {p}; what is missing was taken to be zeros"));
         }
         stats.into_inner().unwrap_or_else(|e| e.into_inner())
     }
@@ -867,7 +867,14 @@ impl Checker<'_> {
             }
         }
         let exprs = table.cols.iter().filter_map(|c| c.expr.as_ref()).chain(plans.iter().flat_map(Plan::exprs));
-        if table.checks.iter().chain(exprs).any(|e| e.always_fails(enc)) {
+        let mut fails = [false; 2];
+        for e in table.checks.iter().chain(exprs) {
+            fails[0] |= e.misuses_rows();
+            fails[1] |= e.always_fails(enc);
+        }
+        if fails[0] {
+            self.report.suspicious(format!("{}: SQLite refuses one of the expressions", table.name));
+        } else if fails[1] {
             self.report
                 .unverified(format!("{}: SQLite could stop with an error at one of the expressions", table.name));
         }

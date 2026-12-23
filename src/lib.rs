@@ -3,10 +3,13 @@
 mod btree;
 mod check;
 mod expr;
+mod func;
 #[cfg(test)]
 mod grammar;
 mod hash;
+mod json;
 mod like;
+mod lock;
 mod pager;
 mod query;
 mod report;
@@ -73,14 +76,32 @@ pub struct Outcome {
     pub notes: Vec<String>,
     /// Something could not be verified, so finding no errors does not mean there are none.
     pub incomplete: bool,
+    /// Some of that is a sign of damage: a definition that could not be read, or a part of the file that is missing.
+    pub suspicious: bool,
     pub stats: Stats,
     pub pages: u32,
     /// Another process wrote to the database during the check.
     pub changed: bool,
 }
 
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Options {
+    /// Take the locks of a reader of SQLite during the check, on Linux and macOS. Others can read, and write to a
+    /// write-ahead log. Anything else that writes has to wait. If the lock is not available within 5 seconds, that is
+    /// an error.
+    pub lock: bool,
+}
+
 /// Checks one database. `Err` means it could not be checked at all.
+///
+/// Do not use this on a database that the same process has opened with SQLite: on Unix, a process that closes a file
+/// loses all locks that SQLite holds there.
 pub fn check_file(path: &Path) -> Result<Outcome, String> {
+    check_file_with(path, Options::default())
+}
+
+/// Like [`check_file`], with options.
+pub fn check_file_with(path: &Path, options: Options) -> Result<Outcome, String> {
     if POOL.get().is_none() {
         start(0)?;
     }
@@ -89,7 +110,7 @@ pub fn check_file(path: &Path) -> Result<Outcome, String> {
     let (send, result) = std::sync::mpsc::channel();
     let path = path.to_path_buf();
     POOL.get().ok_or("no threads")?.spawn(move || {
-        let _ = send.send(std::panic::catch_unwind(|| check_here(&path)));
+        let _ = send.send(std::panic::catch_unwind(|| check_here(&path, options)));
     });
     match result.recv().map_err(|e| e.to_string())? {
         Ok(outcome) => outcome,
@@ -97,13 +118,13 @@ pub fn check_file(path: &Path) -> Result<Outcome, String> {
     }
 }
 
-fn check_here(path: &Path) -> Result<Outcome, String> {
+fn check_here(path: &Path, options: Options) -> Result<Outcome, String> {
     let report = report::Report::default();
-    let (stats, pages, changed) = match pager::Db::open(path)? {
+    let (stats, pages, changed) = match pager::Db::open(path, options.lock)? {
         None => (Stats::default(), 0, false),
         Some(db) => (check::check(&db, &report), db.pages, db.changed()),
     };
-    let incomplete = report.is_incomplete();
+    let (incomplete, suspicious) = (report.is_incomplete(), report.is_suspicious());
     let (error_count, errors, notes) = report.finish();
-    Ok(Outcome { errors, error_count, notes, incomplete, stats, pages, changed })
+    Ok(Outcome { errors, error_count, notes, incomplete, suspicious, stats, pages, changed })
 }

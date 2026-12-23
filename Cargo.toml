@@ -1,6 +1,6 @@
 [package]
 name = "sqlite-parcheck"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Fast, multi-core integrity checker for SQLite databases: a parallel PRAGMA integrity_check, in safe Rust"
@@ -14,6 +14,10 @@ unsafe_code = "forbid"
 
 [dependencies]
 rayon = "1.12"
+
+# Only for --lock: a safe way to lock a part of a file, which the standard library does not have.
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))'.dependencies]
+nix = { version = "0.30", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
 # Only used by the tests, as the reference implementation to compare against.

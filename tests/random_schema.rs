@@ -102,7 +102,7 @@ fn expr(r: &mut Rng, cols: &[&str], depth: usize) -> String {
     }
     let a = expr(r, cols, depth - 1);
     let b = expr(r, cols, depth - 1);
-    match r.below(18) {
+    match r.below(26) {
         0 => format!("{c} IS NOT NULL"),
         1 => format!("{c} IS NULL"),
         2 => format!("{c} NOTNULL"),
@@ -120,6 +120,14 @@ fn expr(r: &mut Rng, cols: &[&str], depth: usize) -> String {
         14 => format!("{c} LIKE 'a%'"),
         15 => format!("{c} IS {}", pick(r, &["5", "NOT 5", "'x'", "NOT NULL"])),
         16 => format!("CASE WHEN {a} THEN {b} ELSE {c} END"),
+        17 => format!("{}({c}{}) > 'b'", pick(r, &["trim", "ltrim", "rtrim"]), pick(r, &["", ", ' a'", ", 'x1'"])),
+        18 => format!("{}({a}, {b}) >= {c}", pick(r, &["min", "max"])),
+        19 => format!("instr({c}, {}) > 0", pick(r, &["'a'", "1", "x'41'", "''", "NULL"])),
+        20 => format!("replace({c}, {}, 'zz') <> {c}", pick(r, &["'a'", "'1'", "''", "' '"])),
+        21 => format!("round({c}{}) < 9", pick(r, &["", ", 1", ", 0", ", 3"])),
+        22 => format!("sign({c}) = {}", pick(r, &["1", "-1", "0"])),
+        23 => format!("hex({c}) < '5'"),
+        24 => format!("{c} < {}", pick(r, &["1e10", "1e22", "2.5e8", "1e-3"])),
         _ => format!("{c} <> {}", pick(r, &["0", "'b '", "1e2"])),
     }
 }
@@ -370,8 +378,9 @@ fn rounds(shard: u64) {
     problems.truncate(4);
     assert!(n == 0, "{n} problems\n{}", problems.join("\n\n"));
     assert!(clean > 0 && caught > 0);
-    // Some 18% of them. With few databases, chance alone could exceed the limit.
-    assert!(clean < 400 || unsure * 4 < clean, "too much is left unverified");
+    // Some 30% of them, as there are many blobs and numbers with long fractions, whose text depends on the version, as
+    // may what round() makes of them. With few databases, chance alone could exceed the limit.
+    assert!(clean < 400 || unsure * 5 < clean * 2, "too much is left unverified");
 }
 
 fn env(name: &str, default: u64) -> u64 {

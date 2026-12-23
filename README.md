@@ -7,7 +7,8 @@ SQLite takes 5 to 8 seconds.
 - **Read-only.** It never writes to your database.
 - **The same verdict as SQLite**, and an honest "I could not check this" where it has none. This is tested against
   SQLite itself on [34,000 databases made by SQLite's own developers](#how-do-i-know-it-works).
-- **Safe Rust.** No `unsafe` in its code; the compiler enforces that (`unsafe_code = "forbid"`).
+- **Safe Rust.** No `unsafe` in its code; the compiler enforces that (`unsafe_code = "forbid"`). It uses two libraries:
+  `rayon` for the threads, and `nix` for the locks.
 - **One small program** that needs neither SQLite nor anything else to be installed. Linux, macOS and Windows.
 
 ## Install
@@ -35,7 +36,8 @@ my.db: CORRUPT, 2 errors
 | Option | Meaning |
 |---|---|
 | `-q`, `--quiet` | print only problems; with `-a`, not the notes either |
-| `-a`, `--accept-notes` | exit with 0 even if something could not be checked |
+| `-a`, `--accept-notes` | exit with 0 even if something could not be checked, such as a virtual table or an unknown function. This does not cover [what may be damage](#what-is-not-checked) |
+| `-l`, `--lock` | lock the database during the check, so that it cannot change (Linux and macOS) |
 | `-m N`, `--max-errors N` | errors to print per file (default: 100, at most 10,000) |
 | `-j N`, `--threads N` | number of threads (default: 4 per core, as some wait for the disk, up to 64, or 1 per core if that is more) |
 
@@ -47,8 +49,18 @@ my.db: CORRUPT, 2 errors
 
 With several files, it is the highest of these.
 
-Do not run it while another program writes to the database. It does not lock the file; if it notices a change, it says
-that the result is not reliable. Corruption found? SQLite's
+**Is another program using the database?** Then use `--lock`. It takes the same locks as a reader of SQLite, so other
+programs can go on reading, and with a write-ahead log (WAL mode) also writing. The log grows meanwhile, as nothing can
+be moved from it to the database. Without such a log, whoever wants to write has to wait until the check is over, or
+gets the message "database is locked". The check begins as soon as the lock is available, and gives up after 5 seconds.
+If nobody has the database open, but there is still a log, the log is not locked, as the next program must be able to
+recover it; a change is noticed then.
+
+Without `--lock`, changes are only noticed by the size, the time and the first bytes of the file, and the start of the
+log. The program says then that the result is not reliable. On some systems, two changes within a few milliseconds can
+have the same time, so this is no guarantee.
+
+Corruption found? SQLite's
 [recovery guide](https://www.sqlite.org/recovery.html) is the place to go on; damage that is only in an index is
 repaired by `REINDEX`.
 
@@ -82,19 +94,31 @@ memory yet, the disk sets the pace.
 
 ## What is not checked
 
-If any of this occurs in a database, the output has a `note:` that says so, and the exit status is 2:
+If any of this occurs in a database, the output has a `note:` that says so, and the exit status is 2. With
+`--accept-notes`, it is 0, except for the kinds in the second list.
 
 - The contents of virtual tables, such as full-text search (FTS) and R-Trees. The ordinary tables behind them are
   checked. SQLite can check the rest quickly: `PRAGMA integrity_check('name_of_the_virtual_table')`.
-- Values of expressions with functions other than `abs`, `coalesce`, `glob`, `ifnull`, `iif`, `length`, `like`, `lower`,
-  `nullif`, `substr`, `typeof`, `upper` and `likely`, or that turn floating-point numbers into text
+- Values of expressions with functions other than `abs`, `coalesce`, `glob`, `hex`, `ifnull`, `iif`, `instr`, `json_extract`,
+  `json_valid`, `length`, `like`, `likely`, `lower`, `ltrim`, `max`, `min`, `nullif`, `replace`, `round`, `rtrim`, `sign`, `substr`,
+  `trim`, `typeof`, `upper`, and the operators `->` and `->>`, or that turn floating-point numbers or blobs into text
+- Results that depend on the version of SQLite. For example, `round(2.675, 2)` is too close to the middle, JSON must be in
+  the strict form of [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259) and not JSON5, and `json_extract` can have
+  only one path. Versions before 3.31, of 2020, were not looked at; they differ for integers beyond 2<sup>53</sup> and a few others
 - Functions and collations that an application defined. SQLite's command line cannot check those either.
 - Text with NUL characters in columns where that matters
 - Defaults and expressions with numbers that not every version of SQLite rounds the same way: integers beyond 64 bits,
-  and floating-point numbers with many digits or large exponents, such as `1e10`
+  and floating-point numbers with more than 15 digits, or with large exponents unless they are exact, as `1e22` is. Of the
+  others, this is less than 1%.
 - Generated columns that depend on each other in chains of more than 1,000, or in more than 10,000 steps
 - Typed generated columns and constant parts of expressions where SQLite itself could stop with an error instead of a
   verdict, such as `json_extract()` of something that is no JSON
+
+These may be a sign of damage, so `--accept-notes` does not accept them:
+
+- Definitions that this program cannot read, or that contain NUL characters. Most likely they are damaged, and SQLite refuses to open the
+  database. They could also come from a newer version of SQLite, or from another program with its own additions.
+- Expressions that SQLite refuses when it uses the table, such as `CHECK ((1, 2))`
 - A last page that is cut off in the middle, unless nothing uses it
 
 Refused: encrypted databases; files with a rollback journal of an unfinished transaction next to them, which SQLite has
@@ -118,8 +142,8 @@ collection of damaged databases that its developers keep from fuzzing. Then it c
 |---|---|---|
 | damaged | damaged | 15,840 |
 | damaged | could not be checked completely | 1,243 |
-| sound | sound | 12,401 |
-| sound | could not be checked completely | 104 |
+| sound | sound | 12,420 |
+| sound | could not be checked completely | 85 |
 | sound | virtual tables not checked | 5,027 |
 | sound | an unused page, which SQLite's tests had set aside for locks | 37 |
 | | **Differ** | **0** |
@@ -129,7 +153,7 @@ about 5 minutes and runs on GitHub for every change to this repository, where yo
 [its output](https://github.com/EthernalFire58/sqlite-integrity-checker/actions).
 
 **2. Random damage.** The sound ones among these databases get random bytes overwritten, or letters of their definitions
-replaced, and both programs judge them again. Twenty runs of the current version made 4,596,400 such files.
+replaced, and both programs judge them again. Twenty runs of version 0.1.0 made 4,596,400 such files.
 SQLite found 2,340,684 of them damaged. This program called 1,683,930 of those damaged and 656,754 not completely checked,
 and none sound. It also reported 2,513 files that SQLite accepts, two thirds of them for a freelist that SQLite did not look at.
 
@@ -147,7 +171,13 @@ that SQLite overlooks. For defaults, columns and keys, the meaning is compared, 
 its whole kind is tested this way. That has found more than a dozen further mistakes that millions of random files had
 missed.
 
-**5. Tests of the tests.** Would the tests notice if the program were wrong? [`tests/mutants.sh`](tests/mutants.sh) breaks
+**5. Older versions of SQLite.** A value counts as certain only if every version gets the same.
+[`tests/versions/run.sh`](tests/versions/run.sh) computes almost a million expressions with nine older versions, from
+3.31 to 3.50, each built twice: with floating-point numbers as on most PCs, and as on other machines. There is no
+difference. This found several cases in which the versions do not agree, two of them in version 0.1.0 of this program,
+and which are now reported as not verified.
+
+**6. Tests of the tests.** Would the tests notice if the program were wrong? [`tests/mutants.sh`](tests/mutants.sh) breaks
 the program in some 2,300 ways, one at a time, such as a `<` that becomes `<=`, and runs the tests each time. In the last
 complete run, they noticed 2,123 of 2,330 changes, 31 more made the program run forever or far too long, and 176 went
 unnoticed. Five of the 176 were real gaps, such as a cell that overlaps the list of cells, and there are tests for them
@@ -157,7 +187,7 @@ databases over 1 GiB, which other tests cover. Closing such gaps has uncovered s
 [results](https://github.com/EthernalFire58/sqlite-integrity-checker/actions/workflows/mutants.yml) list every change that
 went unnoticed.
 
-**6. An independent hunt.** Tests written by the author of a program share the author's blind spots. So before the first
+**7. An independent hunt.** Tests written by the author of a program share the author's blind spots. So before the first
 release, AI agents that had not written the code tried to find files on which the two programs disagree, or other
 faults. Four of them found about 30 mistakes that all of the above had missed. The worst ones called a damaged database
 sound: when the file was opened through a symbolic link, its write-ahead log was ignored, and so was a log that could not
@@ -178,6 +208,7 @@ To run them yourself:
 cargo test --release                          # some 5 minutes
 tests/sqlite_suite/run.sh                     # 5 minutes, needs git, a C compiler and tcl-dev
 cargo test --release --test sound -- --ignored        # databases over 1 GiB
+tests/versions/run.sh                         # 5 minutes, needs curl, a C compiler and Python
 tests/mutants.sh                              # hours, needs cargo-mutants
 FUZZ_SEED=42 FUZZ_ROUNDS=20000 SCHEMA_ROUNDS=2000 EXPR_ROUNDS=500000 GRAMMAR_DEPTH=4 cargo test --release
 ```
