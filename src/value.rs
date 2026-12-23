@@ -285,14 +285,14 @@ fn decode<'p, 'a>(
             0 | 8 | 9 => 0,
             1..=4 => t as usize,
             5 => 6,
-            6 | 7 => 8,
-            _ => return Err("reserved serial type in record"),
+            10 | 11 => return Err("reserved serial type in record"),
+            _ => 8,
         };
         let (b, rest) = body.split_at_checked(len).ok_or(SHORT)?;
         body = rest;
         out.push(match t {
             0 => Val::Null,
-            8 => Val::Int(0),
+            // 8 is the number 0, which is what no bytes amount to below.
             9 => Val::Int(1),
             _ => {
                 if let Some(b) = b.first_chunk() {

@@ -43,7 +43,7 @@ enum Src {
     /// Computed, which may fail for some rows.
     Computed(Expr),
     /// Never computed here.
-    Opaque,
+    Opaque(Option<Expr>),
 }
 
 /// The hash of a whole index entry, and of just its stored columns.
@@ -119,7 +119,8 @@ impl Plan {
             Key::Col(c) if t.cols[*c].expr.is_none() => Src::Col(*c),
             Key::Col(c) if col_ok(*c) => Src::Computed(Expr::Col(*c)),
             Key::Expr(e) if e.is_certain(&col_ok) => Src::Computed(e.clone()),
-            _ => Src::Opaque,
+            Key::Expr(e) => Src::Opaque(Some(e.clone())),
+            Key::Col(_) => Src::Opaque(None),
         };
         let mut parts: Vec<_> = ix.key.iter().map(|k| (k.coll.clone(), k.desc)).collect();
         let mut srcs: Vec<_> = ix.key.iter().map(src).collect();
@@ -144,7 +145,7 @@ impl Plan {
             order: Order { unique: ix.unique.then_some(ix.key.len()), fields: Some(parts.len()), parts },
             computed: srcs.iter().any(|s| matches!(s, Src::Computed(_))),
             plain: srcs.iter().all(|s| matches!(s, Src::Col(_) | Src::Rowid)),
-            partial: AtomicBool::new(srcs.iter().any(|s| matches!(s, Src::Opaque))),
+            partial: AtomicBool::new(srcs.iter().any(|s| matches!(s, Src::Opaque(_)))),
             src: srcs,
             filter: ix.filter,
             unsure: AtomicBool::new(false),
@@ -159,7 +160,7 @@ impl Plan {
         for (i, s) in self.src.iter().enumerate() {
             let Some(v) = value(i, s) else { continue };
             match s {
-                Src::Opaque => {}
+                Src::Opaque(_) => {}
                 Src::Computed(_) => v.hash_into(&mut full),
                 _ => {
                     v.hash_into(&mut full);
@@ -217,7 +218,7 @@ impl Plan {
             Src::Col(c) => row.get(*c).map(Val::borrow).or_else(|| flag(&self.lost)),
             Src::Rowid => Some(row.rowid.borrow()),
             Src::Computed(e) => e.eval(row, row.enc).ok().or_else(|| flag(&self.partial)),
-            Src::Opaque => None,
+            Src::Opaque(_) => None,
         });
         if wanted.is_err() {
             self.unsure.store(true, Relaxed);
@@ -587,7 +588,9 @@ struct Checker<'a> {
 }
 
 pub fn check(db: &Db, report: &Report) -> Stats {
-    Checker { db, report, sound: AtomicBool::new(true) }.run()
+    let c = Checker { db, report, sound: AtomicBool::new(true) };
+    // The caller's thread could have a small stack.
+    rayon::scope(|_| c.run())
 }
 
 impl Checker<'_> {
@@ -777,7 +780,8 @@ impl Checker<'_> {
             }
         }
         for p in &plans {
-            for e in p.exprs() {
+            let opaque = p.src.iter().filter_map(|s| if let Src::Opaque(e) = s { e.as_ref() } else { None });
+            for e in p.exprs().chain(opaque) {
                 if let Some(f) = e.unknown_function() {
                     self.report.unknown_function(&p.name, f);
                 }

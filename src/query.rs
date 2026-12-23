@@ -349,9 +349,14 @@ fn one_select(c: &mut Cur, depth: u32) -> Option<bool> {
     Some(ordered || limited)
 }
 
+/// Whether OVER and WINDOW are keywords before this. FILTER is a name in most places, but not here.
+fn names_window(t: &Tok) -> bool {
+    t.name().is_some() && !t.is_kw("filter")
+}
+
 /// WINDOW is a keyword only where it can start the clause of that name.
 fn at_window(c: &Cur) -> bool {
-    c.at("window") && c.peek2().is_some_and(|t| t.name().is_some()) && c.t.get(c.i + 2).is_some_and(|t| t.is_kw("as"))
+    c.at("window") && c.peek2().is_some_and(names_window) && c.t.get(c.i + 2).is_some_and(|t| t.is_kw("as"))
 }
 
 fn alias(c: &mut Cur) -> Option<()> {
@@ -511,7 +516,7 @@ pub fn filter_over(c: &mut Cur, distinct: bool, ordered: bool, depth: u32) -> Op
         Ast::nested(c, depth)?;
         c.need_sym(")")?;
     }
-    let next = c.peek2().is_some_and(|t| t.is_sym("(") || matches!(t, Tok::Id(..)) && t.name().is_some());
+    let next = c.peek2().is_some_and(|t| t.is_sym("(") || names_window(t));
     if !(c.at("over") && next) {
         return Some(filter);
     }

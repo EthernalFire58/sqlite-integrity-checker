@@ -102,3 +102,47 @@ fn options() {
     let files: Vec<_> = err.lines().map(|l| l.split_once(": cannot check: ").unwrap().0).collect();
     assert_eq!(files, names);
 }
+
+/// Definitions that go as deep as SQLite allows, and deeper: no crash, and the same verdict.
+#[test]
+fn depth() {
+    let plus = |levels, n| (0..levels).fold("a".to_string(), |e, _| format!("({e}{})", " + 1".repeat(n)));
+    let around = |open: &str, n, close: &str| format!("{}a{}", open.repeat(n), close.repeat(n));
+    let mut seen = [0; 3];
+    for e in [
+        plus(1, 998),
+        plus(1, 999),
+        plus(1, 1000),
+        plus(3, 900),
+        plus(200, 4),
+        plus(200, 900),
+        around("(", 200, ")"),
+        around("(", 5000, ")"),
+        around("abs(", 200, ")"),
+        around("abs(", 1000, ")"),
+        around("NOT ", 200, ""),
+        around("NOT ", 201, ""),
+        around("", 999, " COLLATE nocase"),
+        around("", 998, " IS NULL"),
+        around("", 999, " IS NULL"),
+        around("CASE a WHEN 1 THEN ", 200, " END"),
+        around("a IN (1, ", 200, ")"),
+        around("max(1, ", 200, ")"),
+        around("(SELECT ", 100_000, ")"),
+    ] {
+        for sql in [format!("CREATE TABLE t(a CHECK ({e}))"), format!("CREATE TABLE t(a, b AS ({e}) NOT NULL)")] {
+            let t = Temp::new("depth");
+            let c = Connection::open(&t.0).unwrap();
+            c.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES (1); PRAGMA writable_schema = ON;").unwrap();
+            c.execute("UPDATE sqlite_schema SET sql = ?", [&sql]).unwrap();
+            drop(c);
+            let (code, out, err) = run(&[t.0.to_str().unwrap()]);
+            assert!(err.is_empty(), "{err}");
+            let theirs = sqlite_verdict(&t.0).is_ok_and(|e| e.is_empty());
+            // What is too deep is never called good, and what is not too deep has the same verdict.
+            assert!(if theirs { code != 1 } else { code != 0 }, "{}...: {code} {out}", &sql[..60]);
+            seen[code as usize] += 1;
+        }
+    }
+    assert!(seen.iter().all(|&n| n > 1), "{seen:?}");
+}

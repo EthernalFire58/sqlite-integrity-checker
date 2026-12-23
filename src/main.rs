@@ -76,7 +76,9 @@ fn main() -> ExitCode {
     };
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let threads = if args.threads == 0 { cores.max((4 * cores).min(64)) } else { args.threads };
-    if let Err(e) = rayon::ThreadPoolBuilder::new().num_threads(threads).build_global() {
+    // Room for expressions as high as SQLite allows.
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(8 << 20);
+    if let Err(e) = pool.build_global() {
         eprintln!("sqlite-parcheck: cannot start threads: {e}");
         return ExitCode::from(2);
     }

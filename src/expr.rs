@@ -107,7 +107,10 @@ pub enum Ast {
     Call(String, Vec<Ast>, bool),
 }
 
-const DEPTH: u32 = 1000;
+/// The limit of SQLite for the height of an expression.
+const HEIGHT: u32 = 1000;
+/// Its limit for what is nested depends on the version and the kind. This is less than any.
+const NESTING: u32 = 250;
 
 /// Binding strength, from SQLite's grammar.
 mod prec {
@@ -136,7 +139,7 @@ impl Ast {
 
     /// Limits recursion.
     pub fn deeper(depth: u32) -> Option<u32> {
-        (depth < DEPTH).then_some(depth + 1)
+        (depth < NESTING).then_some(depth + 1)
     }
 
     /// `( expr )`
@@ -175,16 +178,23 @@ impl Ast {
     /// AND ends the expression: it belongs to a BETWEEN.
     fn expr(c: &mut Cur, min: u8, no_and: bool, depth: u32) -> Option<Ast> {
         let depth = depth + 1;
-        if depth > DEPTH {
+        if depth > NESTING {
             return None;
         }
+        // Like SQLite, count what is inside, too: a tree of any height would overflow the stack.
+        let before = std::mem::take(&mut c.high);
+        let open = c.at_sym("(");
         let mut lhs = Ast::prefix(c, depth)?;
-        let mut height = 0;
-        while let Some(t) = c.peek() {
-            height += 1;
-            if height > DEPTH {
+        // Parentheses as such are not part of the tree.
+        let mut height = std::mem::take(&mut c.high);
+        let mut more = u32::from(!open || matches!(lhs, Ast::Vector(_) | Ast::Query));
+        loop {
+            height = height.max(std::mem::take(&mut c.high)) + more;
+            more = 1;
+            if height > HEIGHT {
                 return None;
             }
+            let Some(t) = c.peek() else { break };
             let bin = |op, p| Some((op, p));
             let op = match t {
                 Tok::Sym(s) => match *s {
@@ -244,6 +254,8 @@ impl Ast {
                 break;
             }
             c.i += 1 + usize::from(negated);
+            // NOT LIKE is NOT with LIKE inside, but NOT NULL is one thing.
+            more += u32::from(negated && word != "null");
             let not = |a: Ast, n: bool| if n { Ast::Un(Un::Not, Box::new(a)) } else { a };
             let operand = |c: &mut Cur| Ast::expr(c, prec::EQ + 1, false, depth);
             lhs = match word {
@@ -289,6 +301,7 @@ impl Ast {
                 }
             };
         }
+        c.high = before.max(height);
         Some(lhs)
     }
 
@@ -677,7 +690,12 @@ impl Ast {
                 if let (Cmp::Is | Cmp::IsNot, Ast::Name(n, q)) = (op, b.without_hints())
                     && let (None, Some(want)) = (column(n), as_bool(n, *q))
                 {
-                    return Some(Expr::Truth(a, want, *op == Cmp::IsNot));
+                    // Whether likely(TRUE) is the number 1 here depends on when SQLite looks at it.
+                    let hinted = b.calls();
+                    return Some(match hinted {
+                        true => Expr::Opaque(None, vec![*a]),
+                        false => Expr::Truth(a, want, *op == Cmp::IsNot),
+                    });
                 }
                 let b = sub(b)?;
                 let rule = s.rule(&a, &b);
@@ -1271,6 +1289,8 @@ fn substr(args: &[Val], enc: Encoding) -> Result<Val<'static>, Unsure> {
 fn cast<'a>(v: Val<'a>, to: Affinity, enc: Encoding) -> Result<Val<'a>, Unsure> {
     Ok(match (v, to) {
         (Val::Null, _) => Val::Null,
+        // Half a character at the end is dropped by some versions of SQLite only.
+        (Val::Blob(t), Affinity::Text) if enc != Encoding::Utf8 && t.len() % 2 == 1 => return Err(Unsure),
         (Val::Text(t) | Val::Blob(t), Affinity::Text) => Val::Text(t),
         (Val::Text(t) | Val::Blob(t), Affinity::Blob) => Val::Blob(t),
         (v, Affinity::Text) => apply(&v, Some(Affinity::Text), enc)?,
@@ -1399,6 +1419,8 @@ fn arith(op: Bin, a: Val, b: Val, enc: Encoding) -> Result<Val<'static>, Unsure>
 mod tests {
     use super::*;
     use crate::sql::tokenize;
+    use rayon::prelude::*;
+    use rusqlite::{Connection, types::ValueRef};
 
     fn ast(sql: &str) -> Option<Ast> {
         let t = tokenize(sql);
@@ -1517,76 +1539,194 @@ mod tests {
         assert_eq!(resolve("lower(custom(i))", Place::Check).unwrap().unknown_function(), Some("custom"));
     }
 
-    /// Random expressions, many of them slightly broken, must be accepted and have the same
-    /// value in SQLite, unless they are declared uncertain.
-    fn against_sqlite(seed: u64) {
-        use rusqlite::{Connection, types::ValueRef};
-        struct Values<'a>(&'a [Val<'static>]);
-        impl Row for Values<'_> {
-            fn col(&self, c: usize) -> Result<Val<'_>, Unsure> {
-                Ok(self.0[c].borrow())
-            }
-            fn rowid(&self) -> Val<'_> {
-                self.0[COLS.len()].borrow()
+    struct Values<'a>(&'a [Val<'static>]);
+
+    impl Row for Values<'_> {
+        fn col(&self, c: usize) -> Result<Val<'_>, Unsure> {
+            Ok(self.0[c].borrow())
+        }
+        fn rowid(&self) -> Val<'_> {
+            self.0[COLS.len()].borrow()
+        }
+    }
+
+    const COLS: [(&str, &str); 6] =
+        [("i", "INTEGER"), ("t", "TEXT"), ("b", "BLOB"), ("r", "REAL"), ("n", "NUMERIC"), ("u", "TEXT COLLATE NOCASE")];
+    const ATOMS: [&str; 47] = [
+        "i",
+        "t",
+        "b",
+        "r",
+        "n",
+        "u",
+        "i",
+        "t",
+        "u",
+        "rowid",
+        "tab.n",
+        "'tab'.t",
+        "0",
+        "1",
+        "-1",
+        "2",
+        "7",
+        "63",
+        "64",
+        "-64",
+        "0.5",
+        "-2.5",
+        "1e3",
+        "0x10",
+        "1_000",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "9223372036854775808",
+        "'abc'",
+        "'ABC '",
+        "''",
+        "'12'",
+        "' 7 '",
+        "'1.5'",
+        "'2.0'",
+        "'12ab'",
+        "'-0.0x'",
+        "'+.e1'",
+        "'.5.'",
+        "'nope'",
+        "x'616263'",
+        "x''",
+        "NULL",
+        "true",
+        "FALSE",
+        "\"i\"",
+        "\"none\"",
+    ];
+
+    /// Compares expressions with SQLite.
+    struct Bench {
+        c: Connection,
+        info: Vec<ColInfo>,
+        rows: Vec<Vec<Val<'static>>>,
+        enc: Encoding,
+        good: usize,
+        bad: usize,
+        sure: usize,
+        unsure: usize,
+        problems: Vec<String>,
+    }
+
+    impl Bench {
+        fn new(enc: Encoding) -> Bench {
+            let c = Connection::open_in_memory().unwrap();
+            c.execute_batch(match enc {
+                Encoding::Utf8 => "",
+                Encoding::Utf16le => "PRAGMA encoding = 'UTF-16le'",
+                Encoding::Utf16be => "PRAGMA encoding = 'UTF-16be'",
+            })
+            .unwrap();
+            let cols: Vec<String> = COLS.iter().map(|(n, t)| format!("{n} {t}")).collect();
+            c.execute_batch(&format!(
+                "CREATE TABLE tab({}); INSERT INTO tab VALUES
+                 (5, 'abc', x'616263', 5, 5, 'ABC'), (NULL, NULL, NULL, NULL, NULL, NULL), (-1, '12', 12, 0.5, 'x', 'abc  '),
+                 (0, '', '', -2.5, 1.5, ''), (9223372036854775807, ' 7 ', '7', 1e300, 0, 'x')",
+                cols.join(",")
+            ))
+            .unwrap();
+            let mut q = c.prepare("SELECT *, rowid FROM tab").unwrap();
+            let rows: Vec<Vec<Val>> = q
+                .query_map([], |r| Ok((0..=COLS.len()).map(|i| own(r.get_ref_unwrap(i), enc)).collect()))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let info: Vec<ColInfo> = COLS
+                .iter()
+                .map(|(n, t)| ColInfo {
+                    name: n.to_string(),
+                    affinity: if *n == "b" { Affinity::Blob } else { Affinity::of_type(t) },
+                    coll: if *n == "u" { Coll::NoCase } else { Coll::Binary },
+                })
+                .collect();
+            drop(q);
+            Bench { c, info, rows, enc, good: 0, bad: 0, sure: 0, unsure: 0, problems: vec![] }
+        }
+
+        /// Both must accept it or neither, and the values must be equal unless declared uncertain.
+        fn check(&mut self, sql: &str) {
+            let Bench { c, info, rows, enc, good, bad, sure, unsure, problems } = self;
+            let enc = *enc;
+            let scope = Scope { table: "tab", cols: info, rowid: true, rowid_alias: None, place: Place::Check, enc };
+            // Each frame alone could be completed by the text itself.
+            let theirs = c
+                .prepare(&format!("SELECT ({sql}) FROM tab"))
+                .and(c.prepare(&format!("SELECT CASE WHEN 1 THEN {sql} END FROM tab ORDER BY rowid")));
+            let ours = resolve_in(sql, &scope);
+            let (mut q, e) = match (theirs, ours) {
+                (Err(_), None) => {
+                    *bad += 1;
+                    return;
+                }
+                (Ok(q), Some(e)) => (q, e),
+                // Only valid as a value, not where conditions are allowed.
+                (Ok(_), None)
+                    if sql.contains("max") || sql.contains("SELECT") || matches!(ast(sql), Some(a) if rare(&a)) =>
+                {
+                    return;
+                }
+                (Err(e), Some(_)) if e.to_string().contains("no such function") => return,
+                // The name of the database only counts in queries.
+                (Err(e), Some(_)) if e.to_string().contains(".tab.") => return,
+                (t, o) => {
+                    problems.push(format!("{sql}\n    SQLite: {:?}, here: {:?}", t.err(), o.is_some()));
+                    return;
+                }
+            };
+            *good += 1;
+            let mut it = q.query([]).unwrap();
+            for row in rows.iter() {
+                let values = Values(row);
+                let ours = e.eval(&values, enc);
+                let theirs = match it.next() {
+                    Ok(Some(r)) => own(r.get_ref_unwrap(0), enc),
+                    // Such as integer overflow in abs(); no further rows follow.
+                    _ => {
+                        if let Ok(v) = ours
+                            && !sql.contains("->>")
+                            && !sql.contains("like (")
+                            && !sql.contains("abs (")
+                        {
+                            problems.push(format!("{sql}\n    SQLite fails, here {v:?}"));
+                        }
+                        break;
+                    }
+                };
+                match ours {
+                    Err(Unsure) => *unsure += 1,
+                    Ok(v) if format!("{v:?}") == format!("{theirs:?}") => *sure += 1,
+                    Ok(v) => problems.push(format!("{sql}\n    for {row:?}\n    SQLite: {theirs:?}, here: {v:?}")),
+                }
             }
         }
-        const COLS: [(&str, &str); 6] = [
-            ("i", "INTEGER"),
-            ("t", "TEXT"),
-            ("b", "BLOB"),
-            ("r", "REAL"),
-            ("n", "NUMERIC"),
-            ("u", "TEXT COLLATE NOCASE"),
-        ];
-        const ATOMS: [&str; 47] = [
-            "i",
-            "t",
-            "b",
-            "r",
-            "n",
-            "u",
-            "i",
-            "t",
-            "u",
-            "rowid",
-            "tab.n",
-            "'tab'.t",
-            "0",
-            "1",
-            "-1",
-            "2",
-            "7",
-            "63",
-            "64",
-            "-64",
-            "0.5",
-            "-2.5",
-            "1e3",
-            "0x10",
-            "1_000",
-            "9223372036854775807",
-            "-9223372036854775808",
-            "9223372036854775808",
-            "'abc'",
-            "'ABC '",
-            "''",
-            "'12'",
-            "' 7 '",
-            "'1.5'",
-            "'2.0'",
-            "'12ab'",
-            "'-0.0x'",
-            "'+.e1'",
-            "'.5.'",
-            "'nope'",
-            "x'616263'",
-            "x''",
-            "NULL",
-            "true",
-            "FALSE",
-            "\"i\"",
-            "\"none\"",
-        ];
+
+        fn finish(mut self) {
+            let n = self.problems.len();
+            self.problems.truncate(12);
+            assert!(n == 0, "{n} problems\n{}", self.problems.join("\n"));
+        }
+    }
+
+    fn own(v: ValueRef, enc: Encoding) -> Val<'static> {
+        match v {
+            ValueRef::Null => Val::Null,
+            ValueRef::Integer(i) => Val::Int(i),
+            ValueRef::Real(r) => Val::Real(r),
+            // SQLite hands out text as UTF-8.
+            ValueRef::Text(t) => Val::Text(Cow::Owned(enc.encode(&String::from_utf8_lossy(t)))),
+            ValueRef::Blob(t) => Val::Blob(Cow::Owned(t.to_vec())),
+        }
+    }
+
+    /// Random expressions, many of them slightly broken.
+    fn against_sqlite(seed: u64, enc: Encoding) {
         const BIN: [&str; 38] = [
             "+",
             "-",
@@ -1716,48 +1856,8 @@ mod tests {
             }
         }
 
-        let c = Connection::open_in_memory().unwrap();
-        let cols: Vec<String> = COLS.iter().map(|(n, t)| format!("{n} {t}")).collect();
-        c.execute_batch(&format!(
-            "CREATE TABLE tab({}); INSERT INTO tab VALUES
-             (5, 'abc', x'616263', 5, 5, 'ABC'), (NULL, NULL, NULL, NULL, NULL, NULL), (-1, '12', 12, 0.5, 'x', 'abc  '),
-             (0, '', '', -2.5, 1.5, ''), (9223372036854775807, ' 7 ', '7', 1e300, 0, 'x')",
-            cols.join(",")
-        ))
-        .unwrap();
-        let own = |v: ValueRef| match v {
-            ValueRef::Null => Val::Null,
-            ValueRef::Integer(i) => Val::Int(i),
-            ValueRef::Real(r) => Val::Real(r),
-            ValueRef::Text(t) => Val::Text(Cow::Owned(t.to_vec())),
-            ValueRef::Blob(t) => Val::Blob(Cow::Owned(t.to_vec())),
-        };
-        let mut q = c.prepare("SELECT *, rowid FROM tab").unwrap();
-        let rows: Vec<Vec<Val>> = q
-            .query_map([], |r| Ok((0..=COLS.len()).map(|i| own(r.get_ref_unwrap(i))).collect()))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        let info: Vec<ColInfo> = COLS
-            .iter()
-            .map(|(n, t)| ColInfo {
-                name: n.to_string(),
-                affinity: if *n == "b" { Affinity::Blob } else { Affinity::of_type(t) },
-                coll: if *n == "u" { Coll::NoCase } else { Coll::Binary },
-            })
-            .collect();
-        let scope = Scope {
-            table: "tab",
-            cols: &info,
-            rowid: true,
-            rowid_alias: None,
-            place: Place::Check,
-            enc: Encoding::Utf8,
-        };
-
+        let mut bench = Bench::new(enc);
         let rounds = std::env::var("EXPR_ROUNDS").map_or(20_000, |s| s.parse().unwrap());
-        let (mut good, mut bad, mut sure, mut unsure) = (0, 0, 0, 0);
-        let mut problems = vec![];
         for round in 0..rounds {
             let mut x = (seed << 40 | round as u64).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let mut r = |n: usize| {
@@ -1779,61 +1879,11 @@ mod tests {
                 }
             }
             let sql = words.join(" ");
-            // Each frame alone could be completed by the text itself.
-            let theirs = c
-                .prepare(&format!("SELECT ({sql}) FROM tab"))
-                .and(c.prepare(&format!("SELECT CASE WHEN 1 THEN {sql} END FROM tab ORDER BY rowid")));
-            let ours = resolve_in(&sql, &scope);
-            let (mut q, e) = match (theirs, ours) {
-                (Err(_), None) => {
-                    bad += 1;
-                    continue;
-                }
-                (Ok(q), Some(e)) => (q, e),
-                // Only valid as a value, not where conditions are allowed.
-                (Ok(_), None)
-                    if sql.contains("max") || sql.contains("SELECT") || matches!(ast(&sql), Some(a) if rare(&a)) =>
-                {
-                    continue;
-                }
-                (Err(e), Some(_)) if e.to_string().contains("no such function") => continue,
-                // The name of the database only counts in queries.
-                (Err(e), Some(_)) if e.to_string().contains(".tab.") => continue,
-                (t, o) => {
-                    problems.push(format!("{sql}\n    SQLite: {:?}, here: {:?}", t.err(), o.is_some()));
-                    continue;
-                }
-            };
-            good += 1;
-            let mut it = q.query([]).unwrap();
-            for row in &rows {
-                let values = Values(row);
-                let ours = e.eval(&values, Encoding::Utf8);
-                let theirs = match it.next() {
-                    Ok(Some(r)) => own(r.get_ref_unwrap(0)),
-                    // Such as integer overflow in abs(); no further rows follow.
-                    _ => {
-                        if let Ok(v) = ours
-                            && !sql.contains("->>")
-                            && !sql.contains("like (")
-                            && !sql.contains("abs (")
-                        {
-                            problems.push(format!("{sql}\n    SQLite fails, here {v:?}"));
-                        }
-                        break;
-                    }
-                };
-                match ours {
-                    Err(Unsure) => unsure += 1,
-                    Ok(v) if format!("{v:?}") == format!("{theirs:?}") => sure += 1,
-                    Ok(v) => problems.push(format!("{sql}\n    for {row:?}\n    SQLite: {theirs:?}, here: {v:?}")),
-                }
-            }
+            bench.check(&sql);
         }
+        let Bench { good, bad, sure, unsure, .. } = bench;
         println!("{seed}: {good} accepted by both, {bad} refused by both; {sure} values equal, {unsure} uncertain");
-        let n = problems.len();
-        problems.truncate(12);
-        assert!(n == 0, "{n} problems\n{}", problems.join("\n"));
+        bench.finish();
     }
 
     fn resolve_in(sql: &str, s: &Scope) -> Option<Expr> {
@@ -1844,13 +1894,157 @@ mod tests {
         matches!(a, Ast::Rare | Ast::Query) || a.is_vector() || a.children().iter().any(|a| rare(a))
     }
 
+    /// For every operator and function, all values (at @) and pairs of them (@ and #).
+    #[test]
+    fn as_certain_as_possible() {
+        // The last numbers are how many results are uncertain, with UTF-8 and UTF-16.
+        let templates = [
+            ("- @", 10, 10),
+            ("+ @", 5, 5),
+            ("~ @", 25, 25),
+            ("NOT @", 5, 5),
+            ("@ ISNULL", 5, 5),
+            ("@ NOTNULL", 5, 5),
+            ("@ NOT NULL", 5, 5),
+            ("@ IS NULL", 5, 5),
+            ("@ IS NOT NULL", 5, 5),
+            ("@ IS TRUE", 5, 5),
+            ("@ IS NOT FALSE", 5, 5),
+            ("@ IS likely(TRUE)", 220, 220),
+            ("@ IS unlikely(FALSE)", 220, 220),
+            ("@ IS likelihood(TRUE, 0.5)", 220, 220),
+            ("@ IS (TRUE COLLATE binary)", 5, 5),
+            ("CAST(@ AS TEXT)", 26, 32),
+            ("CAST(@ AS INT)", 25, 25),
+            ("CAST(@ AS REAL)", 15, 15),
+            ("CAST(@ AS BLOB)", 26, 26),
+            ("CAST(@ AS NUMERIC)", 25, 25),
+            ("lower(@)", 26, 37),
+            ("upper(@)", 26, 37),
+            ("length(@)", 26, 26),
+            ("abs(@)", 97, 97),
+            ("typeof(@)", 5, 5),
+            ("likely(@)", 5, 5),
+            ("unlikely(@)", 5, 5),
+            ("likelihood(@, 0.5)", 5, 5),
+            ("iif(@, 'y', 'n')", 5, 5),
+            ("iif(@, 1)", 5, 5),
+            ("if(@, 1, 2)", 5, 5),
+            ("iif(NULL, 1, @, 2, 3)", 5, 5),
+            ("@ IN ()", 0, 0),
+            ("@ NOT IN ()", 0, 0),
+            ("@ IN (1, 'abc', NULL)", 5, 5),
+            ("@ NOT IN (5, 'abc')", 5, 5),
+            ("CASE @ WHEN 5 THEN 'x' WHEN 'abc' THEN 'y' ELSE 'z' END", 5, 5),
+            ("CASE WHEN @ THEN 1 END", 5, 5),
+            ("@ BETWEEN 0 AND 10", 5, 5),
+            ("@ NOT BETWEEN 'a' AND 'b'", 5, 5),
+            ("@ COLLATE nocase = 'aBC'", 5, 5),
+            ("'aBC' = @ COLLATE nocase", 5, 5),
+            ("(@ COLLATE nocase || '') = 'ABC'", 205, 205),
+            ("(@ || '') = 'ABC'", 26, 37),
+            ("+ @ = 'ABC'", 5, 5),
+            ("@ COLLATE rtrim = 'abc    '", 5, 5),
+            ("@ LIKE 'A%'", 37, 37),
+            ("@ LIKE '1!%' ESCAPE '!'", 51, 51),
+            ("@ LIKE '%' ESCAPE '%'", 51, 51),
+            ("@ LIKE 'a' ESCAPE 'ab'", 0, 0),
+            ("@ LIKE 'a' ESCAPE ''", 0, 0),
+            ("@ GLOB '*[a-c]'", 37, 37),
+            ("@ GLOB 'a[^x]?'", 37, 37),
+            ("typeof(- @)", 10, 10),
+            ("typeof(+ @)", 5, 5),
+            ("@ = ' 5 '", 5, 5),
+            ("@ < '5'", 5, 5),
+            ("rowid = @", 5, 5),
+            ("@ IS rowid", 5, 5),
+            ("typeof(@ + 1)", 15, 15),
+            ("typeof(@ * 1.0)", 15, 15),
+            ("x'6162' || @", 26, 206),
+            ("lower(x'4142') = @", 5, 220),
+            ("- - @", 10, 10),
+            ("- (@)", 10, 10),
+            ("(@) IS TRUE", 5, 5),
+            ("NOT NOT @", 5, 5),
+            ("NOT @ IS NULL", 5, 5),
+            ("current_date = @", 220, 220),
+            ("@ + #", 1219, 1219),
+            ("@ - #", 1219, 1219),
+            ("@ * #", 1219, 1219),
+            ("@ / #", 1963, 1963),
+            ("@ % #", 1219, 1219),
+            ("@ || #", 2052, 2823),
+            ("@ & #", 1963, 1963),
+            ("@ | #", 1963, 1963),
+            ("@ << #", 1963, 1963),
+            ("@ >> #", 1963, 1963),
+            ("@ = #", 507, 507),
+            ("@ <> #", 507, 507),
+            ("@ < #", 507, 507),
+            ("@ <= #", 507, 507),
+            ("@ > #", 507, 507),
+            ("@ >= #", 507, 507),
+            ("@ IS #", 507, 507),
+            ("@ IS NOT #", 507, 507),
+            ("@ IS DISTINCT FROM #", 507, 507),
+            ("@ AND #", 293, 293),
+            ("@ OR #", 175, 175),
+            ("nullif(@, #)", 435, 435),
+            ("ifnull(@, #)", 234, 234),
+            ("coalesce(NULL, @, #)", 234, 234),
+            ("@ LIKE #", 2823, 2823),
+            ("@ GLOB #", 2823, 2823),
+            ("substr(@, #)", 5898, 5898),
+            ("substr('abcdef', @, #)", 7268, 7268),
+            ("substring(x'616263', @, #)", 7268, 7268),
+            ("substr(@, 2, #)", 5390, 5390),
+            ("CASE @ WHEN # THEN 1 ELSE 0 END", 507, 507),
+            ("@ IN (#, 5)", 489, 489),
+            ("@ NOT BETWEEN # AND 7", 507, 507),
+            ("@ BETWEEN - 3 AND #", 507, 507),
+            ("@ COLLATE nocase = #", 507, 507),
+            ("@ < # COLLATE rtrim", 507, 507),
+            ("typeof(@ + #)", 1219, 1219),
+            ("typeof(@ / #)", 1963, 1963),
+            ("CAST(@ AS INT) = #", 1295, 1295),
+            ("CAST(@ AS TEXT) = #", 1940, 2180),
+            ("nullif(@ COLLATE nocase, #)", 435, 435),
+        ];
+        let mut atoms: Vec<&str> = ATOMS.iter().copied().filter(|a| !a.contains('(')).collect();
+        atoms.sort_unstable();
+        atoms.dedup();
+        let count = |enc, t: &str| {
+            let mut b = Bench::new(enc);
+            for x in &atoms {
+                let sql = t.replace('@', x);
+                if t.contains('#') {
+                    atoms.iter().for_each(|y| b.check(&sql.replace('#', y)));
+                } else {
+                    b.check(&sql);
+                }
+            }
+            let unsure = b.unsure;
+            b.finish();
+            unsure
+        };
+        templates.into_par_iter().for_each(|(t, utf8, utf16)| {
+            assert_eq!([count(Encoding::Utf8, t), count(Encoding::Utf16le, t)], [utf8, utf16], "{t}");
+        });
+    }
+
     #[test]
     fn against_sqlite_a() {
-        against_sqlite(1);
+        against_sqlite(1, Encoding::Utf8);
+    }
+
+    #[test]
+    fn against_sqlite_utf16() {
+        against_sqlite(3, Encoding::Utf16le);
+        against_sqlite(4, Encoding::Utf16be);
     }
 
     #[test]
     fn against_sqlite_b() {
-        against_sqlite(2);
+        against_sqlite(2, Encoding::Utf8);
     }
 }

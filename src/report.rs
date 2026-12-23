@@ -67,3 +67,35 @@ impl Report {
         (self.count.into_inner(), e, n.into_iter().collect())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_a_limited_number() {
+        for n in [0, 1, KEEP - 1, KEEP, KEEP + 1, KEEP + 50] {
+            let r = Report::default();
+            (0..n).for_each(|i| r.error(|| i.to_string()));
+            let (count, errors, notes) = r.finish();
+            assert_eq!((count, errors.len() as u64, notes.len()), (n, n.min(KEEP), 0));
+        }
+    }
+
+    #[test]
+    fn what_makes_it_incomplete() {
+        let after = |f: fn(&Report)| {
+            let r = Report::default();
+            f(&r);
+            (r.is_incomplete(), r.finish().2.join(";"))
+        };
+        assert_eq!(after(|r| r.note("hm".into())), (false, "hm".into()));
+        assert_eq!(after(|r| r.unverified("hm".into())), (true, "hm".into()));
+        let (incomplete, text) = after(|r| r.unknown_function("t", "f"));
+        assert!(incomplete && text.starts_with("t: uses f(), "));
+        let (incomplete, text) = after(|r| r.unknown_collation("t", "c"));
+        assert!(incomplete && text.starts_with("t: uses collation c, "));
+        let (incomplete, text) = after(|r| r.not_understood("t"));
+        assert!(incomplete && text.starts_with("t: definition not understood"));
+    }
+}

@@ -328,3 +328,39 @@ impl Db {
         if p == self.pending_page() { p + 1 } else { p }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever another program does to one of the files is noticed.
+    #[test]
+    fn notices_changes() {
+        let dir = std::env::temp_dir().join(format!("parcheck-changes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.db");
+        rusqlite::Connection::open(&path).unwrap().execute_batch("CREATE TABLE t(a)").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        for name in ["a.db", "a.db-wal", "a.db-journal"] {
+            let f = dir.join(name);
+            // A new length.
+            let db = Db::open(&path).unwrap().unwrap();
+            assert!(!db.changed());
+            std::fs::write(&f, [&bytes[..], b"more"].concat()).unwrap();
+            assert!(db.changed(), "{name}");
+            // The same length, but a new time.
+            std::fs::write(&f, &bytes).unwrap();
+            let db = Db::open(&path).unwrap().unwrap();
+            assert!(!db.changed());
+            let later = SystemTime::now() + std::time::Duration::from_secs(60);
+            File::options().write(true).open(&f).unwrap().set_modified(later).unwrap();
+            assert!(db.changed(), "{name}");
+            if name != "a.db" {
+                let db = Db::open(&path).unwrap().unwrap();
+                std::fs::remove_file(&f).unwrap();
+                assert!(db.changed(), "{name}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

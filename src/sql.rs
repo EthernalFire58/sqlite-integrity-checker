@@ -265,6 +265,8 @@ fn quoted(sql: &str) -> Option<(String, usize)> {
 pub struct Cur<'t> {
     pub t: &'t Tokens<'t>,
     pub i: usize,
+    /// The height of the highest expression so far.
+    pub high: u32,
 }
 
 impl<'t> Cur<'t> {
@@ -277,7 +279,7 @@ impl<'t> Cur<'t> {
     }
 
     pub fn new(t: &'t Tokens<'t>) -> Cur<'t> {
-        Cur { t, i: 0 }
+        Cur { t, i: 0, high: 0 }
     }
     pub fn peek(&self) -> Option<&'t Tok> {
         self.t.get(self.i)
