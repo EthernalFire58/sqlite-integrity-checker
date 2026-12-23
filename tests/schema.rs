@@ -678,6 +678,8 @@ fn failing_expressions() {
         "a IN (1, abs(@))",
         "a IN (1, 2, abs(@))",
         "a IN (1, 2, abs(a))",
+        "a IN (@, abs(a))",
+        "a IN (abs(a), @)",
         "a || (1, 2)",
         "coalesce(1, (1, 2))",
         "a IN (1, (1, 2))",
@@ -753,4 +755,186 @@ fn failing_expressions() {
     let (sound, stopped) = (results.iter().filter(|r| r.0).count(), results.iter().filter(|r| r.1).count());
     println!("{} variants, {sound} of them sound, and SQLite stops at {stopped}", variants.len());
     assert!(sound > 200 && stopped > 200, "{sound} {stopped}");
+}
+
+/// What is said about a file, which must not contradict SQLite: `None` if it could not be verified.
+fn verdict(what: &str, b: &[u8]) -> Option<bool> {
+    let t = Temp::new("verdict");
+    std::fs::write(&t.0, b).unwrap();
+    let theirs = sqlite_verdict(&t.0);
+    let o = sqlite_parcheck::check_file(&t.0).unwrap();
+    let ours = if o.error_count > 0 { Some(false) } else { (!o.incomplete).then_some(true) };
+    let agree = ours.is_none_or(|ours| ours == (theirs == Ok(vec![])));
+    assert!(agree, "{what}: SQLite: {theirs:?}, here: {:?} {:?}", o.errors, o.notes);
+    ours
+}
+
+/// Characters of every length in the definitions of databases in every encoding. In half of the files, the
+/// definition has got another character than the data.
+#[test]
+fn characters_in_definitions() {
+    let chars = [
+        0x7f, 0x80, 0xe9, 0xff, 0x100, 0x15f, 0x7ff, 0x800, 0x20ac, 0xd7ff, 0xe000, 0xfffd, 0xfffe, 0xffff, 0x1_0000,
+        0x1_f600, 0x3_ffff, 0x4_0000, 0xf_ffff, 0x10_0000, 0x10_ff7f, 0x10_ff80, 0x10_ffe4, 0x10_ffff,
+    ]
+    .map(|c| char::from_u32(c).unwrap());
+    let definitions = [
+        (
+            "CREATE TABLE t(a); INSERT INTO t VALUES (1); ALTER TABLE t ADD COLUMN b DEFAULT 'x@y'; CREATE INDEX i ON t(b)",
+            "t",
+        ),
+        ("CREATE TABLE t(a); INSERT INTO t VALUES ('@'), ('x'); CREATE INDEX i ON t(a) WHERE a = '@'", "i"),
+        ("CREATE TABLE t(a); INSERT INTO t VALUES ('@'), ('x'); CREATE INDEX i ON t(a || '@')", "i"),
+        ("CREATE TABLE t(a CHECK (a <> '@')); INSERT INTO t VALUES ('x')", "t"),
+        ("CREATE TABLE t(a CHECK (a = '@')); INSERT INTO t VALUES ('@')", "t"),
+    ];
+    let mut variants = vec![];
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for (sql, name) in definitions {
+            for (i, c) in chars.iter().enumerate() {
+                for other in [*c, chars[(i + 1) % chars.len()], '\u{fffd}'] {
+                    let change =
+                        format!("UPDATE sqlite_schema SET sql = replace(sql, '{c}', '{other}') WHERE name = '{name}'");
+                    let sql = format!("PRAGMA encoding = '{encoding}'; {}; {change}", sql.replace('@', &c.to_string()));
+                    variants.push((sql.escape_debug().to_string(), file(&sql)));
+                }
+            }
+        }
+    }
+    let seen: Vec<_> = variants.par_iter().map(|(what, b)| verdict(what, b)).collect();
+    let count = |v| seen.iter().filter(|s| **s == v).count();
+    println!("{} sound, {} damaged, {} not verified", count(Some(true)), count(Some(false)), count(None));
+    assert!(count(Some(true)) > 400 && count(Some(false)) > 300);
+    // The version of SQLite decides what becomes of these two characters, but only in UTF-16.
+    let depends = |sql: &str| sql.contains("UTF-16") && ["\\u{fffe}", "\\u{ffff}"].iter().any(|c| sql.contains(c));
+    let wrong: Vec<_> = variants.iter().zip(&seen).filter(|(v, s)| s.is_none() && !depends(&v.0)).collect();
+    assert!(wrong.is_empty() && count(None) > 30, "{:?}", wrong.first().map(|w| &w.0.0));
+}
+
+/// Defaults of columns that were added later. The index has the value of one default, and the definition
+/// has got another one.
+#[test]
+fn defaults_of_added_columns() {
+    let defaults = [
+        "0",
+        "-0",
+        "1",
+        "+1",
+        "-1",
+        "(- +1)",
+        "(+ -1)",
+        "1.0",
+        "1e0",
+        "1.5",
+        "-1.5",
+        "9223372036854775807",
+        "9223372036854775808",
+        "-9223372036854775807",
+        "-9223372036854775808",
+        "-9223372036854775809",
+        "1e18",
+        "1e19",
+        "0x10",
+        "-0x10",
+        "0x7fffffffffffffff",
+        "0xffffffffffffffff",
+        "-0x8000000000000000",
+        "1_000",
+        "1000",
+        "'1'",
+        "'-1'",
+        "'+1'",
+        "'0x10'",
+        "' 1 '",
+        "'1e0'",
+        "x'31'",
+        "NULL",
+        "true",
+        "false",
+        "''",
+        "(1)",
+        "(-1)",
+    ];
+    let mut pairs = vec![];
+    for ty in ["", "INT", "REAL", "TEXT", "BLOB", "NUMERIC"] {
+        for a in defaults {
+            pairs.extend(defaults.map(|b| (ty, a, b)));
+        }
+    }
+    let seen: Vec<_> = pairs
+        .par_iter()
+        .map(|(ty, a, b)| {
+            let sql = format!(
+                "CREATE TABLE t(a); INSERT INTO t VALUES (1); ALTER TABLE t ADD COLUMN b {ty} DEFAULT {a};
+                 CREATE INDEX i ON t(b); UPDATE sqlite_schema SET sql = '{}' WHERE name = 't'",
+                format!("CREATE TABLE t(a, b {ty} DEFAULT {b})").replace('\'', "''")
+            );
+            (verdict(&sql, &file(&sql)), a == b)
+        })
+        .collect();
+    let count = |v| seen.iter().filter(|s| s.0 == v).count();
+    println!("{} sound, {} damaged, {} not verified", count(Some(true)), count(Some(false)), count(None));
+    assert!(seen.iter().all(|s| !s.1 || s.0 != Some(false)));
+    // Those are numbers that are large, or that become text with a fraction: the result depends on the version.
+    assert_eq!(count(None), 27 * defaults.len());
+    assert!(count(Some(true)) > 500 && count(Some(false)) > 4000);
+}
+
+/// Definitions that must be understood completely, each with rows that suit them.
+#[test]
+fn understood_definitions() {
+    let list = [
+        ("a CHECK (rowid > 0)", ""),
+        ("a CHECK (_rowid_ + oid > 0 OR a = 5)", ""),
+        ("rowid CHECK (rowid = 1)", ""),
+        ("a CHECK (a = 1 OR round(a) = 7)", ""),
+        ("a, FOREIGN KEY (a DESC) REFERENCES t(a)", ""),
+        ("a, FOREIGN KEY (a ASC) REFERENCES t(a ASC)", ""),
+        ("a, FOREIGN KEY (a COLLATE nocase) REFERENCES t(a COLLATE nocase DESC)", ""),
+    ];
+    for (columns, options) in list {
+        let sql = format!(
+            "CREATE TABLE t(a); INSERT INTO t VALUES (1); CREATE INDEX i ON t(a);
+             UPDATE sqlite_schema SET sql = 'CREATE TABLE t({columns}){options}' WHERE name = 't'"
+        );
+        let sql = if columns.starts_with("rowid") {
+            sql.replace("ON t(a)", "ON t(rowid)").replace("t(a);", "t(rowid);")
+        } else {
+            sql
+        };
+        assert_eq!(verdict(&sql, &file(&sql)), Some(true), "{sql}");
+    }
+}
+
+/// What depends on a value that is not computed here must neither be called wrong nor right.
+#[test]
+fn uncertain_columns() {
+    for columns in
+        ["g AS (round(a, 1)), h AS (g)", "g AS (a), h AS (round(g, 1) + a)", "f AS (round(a)), g AS (f), h AS (a + g)"]
+    {
+        for index in ["(h)", "(a) WHERE h > 1", "(g, h) WHERE a > 1", "(a) WHERE h > 1 AND a < 3", "(a, h) WHERE g > 1"]
+        {
+            let sql = format!(
+                "CREATE TABLE t(a, {columns}); INSERT INTO t VALUES (1), (2.25), (3), (NULL), ('x'); CREATE INDEX i ON t{index}"
+            );
+            assert_eq!(verdict(&sql, &file(&sql)), None, "{sql}");
+        }
+    }
+}
+
+/// Text in UTF-16 that ends in the middle of a character.
+#[test]
+fn halves_of_characters() {
+    let texts = ["6100", "610062", "61", "00d8", "3dd8", "3dd800de", "3dd800", "00dc", "3dd86100", "6100d8"];
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for text in texts {
+            for index in ["a", "a || 'x'", "'x' || a", "a || a", "upper(a)", "length(a)", "a < 'b'", "a LIKE 'a%'"] {
+                let sql = format!(
+                    "PRAGMA encoding = '{encoding}'; CREATE TABLE t(a);
+                     INSERT INTO t VALUES (CAST(x'{text}' AS TEXT)); CREATE INDEX i ON t({index})"
+                );
+                verdict(&sql, &file(&sql));
+            }
+        }
+    }
 }

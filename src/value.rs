@@ -36,8 +36,8 @@ pub fn raw_byte(c: char) -> Option<u8> {
 }
 
 impl Encoding {
-    /// The value of a string in the schema.
-    pub fn encode_schema(self, s: &str) -> Vec<u8> {
+    /// The value of a string in the schema, unless it depends on the version of SQLite.
+    pub fn encode_schema(self, s: &str) -> Option<Vec<u8>> {
         let mut raw = Vec::with_capacity(s.len());
         for c in s.chars() {
             match raw_byte(c) {
@@ -46,32 +46,16 @@ impl Encoding {
             }
         }
         if self == Encoding::Utf8 {
-            return raw;
+            return Some(raw);
         }
-        // The way SQLite reads UTF-8.
-        let mut out = String::new();
-        let mut it = raw.into_iter().peekable();
-        while let Some(b) = it.next() {
-            let mut c = u32::from(b);
-            if b >= 0xc0 {
-                c = match b {
-                    0xc0..0xe0 => c & 0x1f,
-                    0xe0..0xf0 => c & 0x0f,
-                    0xf0..0xf8 => c & 0x07,
-                    0xf8..0xfc => c & 0x03,
-                    0xfc..0xfe => c & 0x01,
-                    _ => 0,
-                };
-                while let Some(b) = it.next_if(|b| b & 0xc0 == 0x80) {
-                    c = c.wrapping_shl(6).wrapping_add(u32::from(b & 0x3f));
-                }
-                if c < 0x80 || c & !1 == 0xfffe {
-                    c = 0xfffd;
-                }
-            }
-            out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
-        }
-        self.encode(&out)
+        // Text that was UTF-16 can only be broken at its very end, which is not inside a string.
+        self.encode_result(&String::from_utf8_lossy(&raw))
+    }
+
+    /// Converts what SQLite has in UTF-8. Not all of its versions leave these two characters alone.
+    pub fn encode_result(self, s: &str) -> Option<Vec<u8>> {
+        let same = self == Encoding::Utf8 || !s.contains(['\u{fffe}', '\u{ffff}']);
+        same.then(|| self.encode(s))
     }
 
     /// The text in UTF-8, as SQLite converts it. Half a surrogate pair takes whatever follows as the
@@ -495,6 +479,20 @@ mod tests {
         assert_eq!(varint(&[0xff; 9], &mut at), Some(u64::MAX));
         at = 0;
         assert_eq!(varint(&[0x81], &mut at), None);
+    }
+
+    /// The places of big values, after one value of every small type.
+    #[test]
+    fn places_of_big_values() {
+        let sizes = [0, 1, 2, 3, 4, 6, 8, 8, 0, 0];
+        for (t, size) in sizes.into_iter().enumerate() {
+            // A blob of 1000 bytes has type 2012.
+            let head = [5, t as u8, 0x8f, 0x5c, 1];
+            let len = head.len() + size + 1000 + 1;
+            assert_eq!(unneeded(&head, len, |_| false), Some(vec![(5 + size, 1005 + size)]), "type {t}");
+            assert_eq!(unneeded(&head, len, |c| c == 1), Some(vec![]));
+            assert_eq!(unneeded(&head, len + 1, |_| false), Some(vec![]));
+        }
     }
 
     /// Leaving out big values changes nothing else, however the record is cut into pieces.

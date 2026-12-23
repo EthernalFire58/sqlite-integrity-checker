@@ -187,6 +187,12 @@ fn every_byte_of_a_log() {
             seal(&mut l, page, big);
             logs.push((format!("page size {}", 1u32 << shift), l));
         }
+        for size in [0, 1, 2, 3, 511, 513, 768, 1000, 1023, 1536, 24, 0x8000_0200, 0x0002_0200] {
+            let mut l = log.clone();
+            put(&mut l, 8, size);
+            seal(&mut l, page, big);
+            logs.push((format!("page size {size}"), l));
+        }
         logs.extend((0..=log.len()).map(|n| (format!("{n} bytes"), log[..n].to_vec())));
         let (rows, errors) = agree(&old, &logs);
         println!("{} logs: {} old, {} new, {errors} refused", logs.len(), rows[1], rows[3]);

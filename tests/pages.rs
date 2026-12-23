@@ -23,6 +23,38 @@ fn file(reserved: usize, sql: &str) -> Vec<u8> {
     b
 }
 
+/// Compares the verdicts on variants in parts, as all of them together would not fit in the memory of a
+/// 32-bit process.
+#[derive(Default)]
+struct Parts {
+    variants: Vec<(String, Vec<u8>)>,
+    count: usize,
+    sound: usize,
+    /// SQLite may accept a last page that is cut, or report an I/O error.
+    may_be_cut: bool,
+}
+
+impl Parts {
+    fn push(&mut self, variant: (String, Vec<u8>)) {
+        self.variants.push(variant);
+        if self.variants.len() == 2000 {
+            self.compare();
+        }
+    }
+
+    fn compare(&mut self) {
+        let v = std::mem::take(&mut self.variants);
+        self.count += v.len();
+        self.sound += if self.may_be_cut { compare_except(&v, |errors| errors.is_empty()) } else { compare(&v) };
+    }
+
+    fn finish(mut self) {
+        self.compare();
+        println!("{} variants, {} of them sound", self.count, self.sound);
+        assert!(self.sound > 0 && self.sound < self.count);
+    }
+}
+
 fn get(b: &[u8], at: usize, n: usize) -> usize {
     b[at..at + n].iter().fold(0, |x, &y| x << 8 | usize::from(y))
 }
@@ -69,7 +101,7 @@ fn every_value_in_page_headers() {
 fn page_headers(reserved: usize) {
     let b = sample(reserved, "");
     assert_eq!(compare(&[("unchanged".into(), b.clone())]), 1);
-    let mut variants = vec![];
+    let mut variants = Parts::default();
     for p in typical_pages(&b) {
         let mut fields = vec![("first free block", p + 1, 2), ("cells", p + 3, 2), ("content", p + 5, 2)];
         let cells = p + if b[p] < 10 { 12 } else { 8 };
@@ -86,14 +118,13 @@ fn page_headers(reserved: usize) {
             }
         }
     }
-    let sound = compare(&variants);
-    println!("{} variants, {sound} of them sound", variants.len());
+    variants.finish();
 }
 
 #[test]
 fn every_value_in_cells() {
     let b = sample(12, "");
-    let mut variants = vec![];
+    let mut variants = Parts::default();
     for p in typical_pages(&b) {
         let cell = p + get(&b, p + if b[p] < 10 { 12 } else { 8 } + 2, 2);
         for at in cell..cell + 14 {
@@ -104,14 +135,13 @@ fn every_value_in_cells() {
             }
         }
     }
-    let sound = compare(&variants);
-    println!("{} variants, {sound} of them sound", variants.len());
+    variants.finish();
 }
 
 #[test]
 fn every_value_in_the_file_header() {
     let b = sample(0, "");
-    let mut variants = vec![];
+    let mut variants = Parts { may_be_cut: true, ..Parts::default() };
     for at in 0..100 {
         for v in 0..256 {
             let mut c = b.clone();
@@ -123,9 +153,7 @@ fn every_value_in_the_file_header() {
     for len in (0..b.len()).step_by(61).chain((1..5).map(|n| b.len() - n * PAGE)) {
         variants.push((format!("{len} of {} bytes", b.len()), b[..len].to_vec()));
     }
-    // SQLite may accept a last page that is cut, or report an I/O error.
-    let sound = compare_except(&variants, |errors| errors.is_empty());
-    println!("{} variants, {sound} of them sound", variants.len());
+    variants.finish();
 }
 
 /// Free blocks must be in order, with at least four bytes between them.
@@ -294,6 +322,37 @@ fn every_byte_of_maps() {
     }
     let sound = compare(&variants);
     println!("{} variants, {sound} of them sound", variants.len());
+}
+
+/// The first and the last entries of every map, in a database that has several.
+#[test]
+fn several_maps() {
+    let mut variants = vec![];
+    for reserved in [0, 1, 2, 3, 8] {
+        let b = file(
+            reserved,
+            "PRAGMA auto_vacuum = FULL; CREATE TABLE t(a, b); CREATE INDEX i ON t(a);
+             WITH RECURSIVE n(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM n WHERE x < 110)
+               INSERT INTO t SELECT printf('%030d', x), zeroblob(x % 9 * 200) FROM n;",
+        );
+        let entries = (PAGE - reserved) / 5;
+        let maps: Vec<_> = (1..b.len() / PAGE).step_by(entries + 1).collect();
+        assert!(maps.len() > 2, "{}", b.len() / PAGE);
+        variants.push((format!("{reserved} reserved"), b.clone()));
+        for p in maps {
+            let ends = [0, 1, entries - 2, entries - 1].map(|n| n * 5..n * 5 + 5);
+            for at in ends.into_iter().flatten().chain(entries * 5..PAGE).map(|at| p * PAGE + at) {
+                for v in [b[at] ^ 1, b[at].wrapping_add(1), b[at].wrapping_sub(1), 0] {
+                    let mut c = b.clone();
+                    c[at] = v;
+                    variants.push((format!("{reserved} reserved, byte {at} = {v}, was {}", b[at]), c));
+                }
+            }
+        }
+    }
+    let sound = compare(&variants);
+    println!("{} variants, {sound} of them sound", variants.len());
+    assert!(sound > 5 && sound < variants.len() / 2);
 }
 
 /// Only the root of an empty tree has no cells. The tree of the schema is an exception: when page 1
@@ -698,6 +757,70 @@ fn long_values() {
     });
     println!("{} variants, {sound} of them sound", variants.len());
     assert!(sound > 500 && sound < variants.len() * 3 / 4);
+}
+
+/// Expressions of a number that is none, which SQLite takes for NULL. The index has the entry for NULL, or that
+/// of the number that was there before.
+#[test]
+fn no_number_in_expressions() {
+    let exprs = [
+        "a",
+        "typeof(a)",
+        "a IS NULL",
+        "a = a",
+        "coalesce(a, 5)",
+        "a + 1",
+        "-a",
+        "a || 'x'",
+        "CAST(a AS TEXT)",
+        "abs(a)",
+        "a IN (1, NULL)",
+        "a BETWEEN 0 AND 9",
+        "CASE a WHEN 1.5 THEN 1 ELSE 2 END",
+        "nullif(a, 1)",
+        "a AND 0",
+        "NOT a",
+        "a > 1",
+        "length(a)",
+        "a IS 1.5",
+        "iif(a, 1, 2)",
+    ];
+    let (mut variants, mut numbers) = (vec![], vec![]);
+    for ty in ["", "REAL", "TEXT", "INT", "REAL NOT NULL"] {
+        for e in exprs {
+            for (rest, index) in [
+                (String::new(), format!("({e})")),
+                (String::new(), format!("(b) WHERE {e}")),
+                (format!(", CHECK ({e})"), "(b)".into()),
+                (format!(", g AS ({e}) NOT NULL"), "(g)".into()),
+                (format!(", g AS ({e}) STORED"), "(g)".into()),
+            ] {
+                let with = |value: &str| {
+                    let sql = format!(
+                        "PRAGMA ignore_check_constraints = 1; CREATE TABLE t(a {ty}, b DEFAULT 7{rest}); CREATE INDEX i ON t{index};
+                         INSERT OR IGNORE INTO t(a) VALUES ({value})"
+                    );
+                    file(0, &sql)
+                };
+                let number = with("1.5");
+                let at = number.windows(8).rposition(|w| w == 1.5f64.to_be_bytes());
+                let Some(at) = at.filter(|at| at / PAGE == 1) else { continue };
+                let mut changed = number.clone();
+                changed[at..at + 8].copy_from_slice(&f64::NAN.to_be_bytes());
+                let null = with("NULL");
+                let mixed = [&changed[..2 * PAGE], &null[2 * PAGE..]].concat();
+                numbers.push((format!("{ty}{rest}, i{index}: 1.5"), number));
+                for (what, b) in [("NaN", changed), ("NaN and entry of NULL", mixed)] {
+                    variants.push((format!("{ty}{rest}, i{index}: {what}"), b));
+                }
+            }
+        }
+    }
+    // A fraction as text may depend on the version.
+    compare_except(&numbers, |errors| errors.is_empty());
+    let sound = compare(&variants);
+    println!("{} variants, {sound} of them sound", variants.len());
+    assert!(sound > 300 && sound < variants.len() * 3 / 4);
 }
 
 /// Numbers in the headers of records that are written with more bytes than necessary. SQLite reads them, but goes

@@ -506,7 +506,7 @@ impl Ast {
     pub fn literal(&self, enc: Encoding) -> Option<Val<'static>> {
         Some(match self {
             Ast::Null => Val::Null,
-            Ast::Str(s) => Val::Text(Cow::Owned(enc.encode_schema(s))),
+            Ast::Str(s) => Val::Text(Cow::Owned(enc.encode_schema(s)?)),
             Ast::Blob(b) => Val::Blob(Cow::Owned(b.clone())),
             Ast::Num(n) => number(n, false)?,
             Ast::Un(Un::Neg, a) => match &**a {
@@ -598,7 +598,7 @@ fn is_integer(n: &str) -> bool {
 fn whole(n: &str, aff: Affinity, enc: Encoding) -> Result<Val<'static>, Unsure> {
     let v = match n.parse() {
         Ok(i) => Val::Int(i),
-        Err(_) => Val::Text(Cow::Owned(enc.encode_schema(n))),
+        Err(_) => Val::Text(Cow::Owned(enc.encode(n))),
     };
     let aff = if aff == Affinity::Blob { Affinity::Numeric } else { aff };
     apply_affinity(v, aff, enc)
@@ -757,7 +757,10 @@ impl Ast {
             }
             Ast::Name(n, q) => match column(n) {
                 Some(c) => c,
-                None if *q == Quote::Double => Expr::Val(Val::Text(Cow::Owned(s.enc.encode_schema(n)))),
+                None if *q == Quote::Double => match s.enc.encode_schema(n) {
+                    Some(t) => Expr::Val(Val::Text(Cow::Owned(t))),
+                    None => Expr::Opaque(None, vec![]),
+                },
                 None => Expr::Val(Val::Int(as_bool(n, *q)?.into())),
             },
             Ast::Qualified(t, n) => {
@@ -926,6 +929,7 @@ impl Ast {
                     None => return Ok(None),
                 },
             },
+            Ast::Str(_) => self.literal(enc).ok_or(Unsure)?,
             a => match a.literal(enc) {
                 Some(v) => v,
                 None => return Ok(None),
@@ -1398,7 +1402,8 @@ fn call(f: Func, v: Val, enc: Encoding) -> Result<Val<'static>, Unsure> {
         (Func::Lower | Func::Upper, Val::Text(t)) => {
             let t = enc.decode(&t);
             let t = std::str::from_utf8(&t).map_err(|_| Unsure)?;
-            text(&if f == Func::Lower { t.to_ascii_lowercase() } else { t.to_ascii_uppercase() })
+            let t = if f == Func::Lower { t.to_ascii_lowercase() } else { t.to_ascii_uppercase() };
+            Val::Text(Cow::Owned(enc.encode_result(&t).ok_or(Unsure)?))
         }
         (Func::Length, Val::Text(t)) => {
             let t = enc.decode(&t);
@@ -1486,7 +1491,10 @@ fn substr(args: &[Val], enc: Encoding) -> Result<Val<'static>, Unsure> {
     }
     let (from, n) = (from as usize, n as usize);
     Ok(match (text, &args[0]) {
-        (Some(t), _) => Val::Text(Cow::Owned(enc.encode(&t.chars().skip(from).take(n).collect::<String>()))),
+        (Some(t), _) => {
+            let part: String = t.chars().skip(from).take(n).collect();
+            Val::Text(Cow::Owned(enc.encode_result(&part).ok_or(Unsure)?))
+        }
         (_, Val::Blob(b)) => Val::Blob(Cow::Owned(b.iter().skip(from).take(n).copied().collect())),
         _ => return Err(Unsure),
     })

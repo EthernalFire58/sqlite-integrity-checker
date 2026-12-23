@@ -103,6 +103,14 @@ mod tests {
     }
 
     #[test]
+    fn only_control_characters_are_replaced() {
+        let show = |s: &str| printable(s.into());
+        assert_eq!(show("\u{e9} \u{1f600}"), "\u{e9} \u{1f600}");
+        assert_eq!(show("\u{e9}\n\u{1f600}\u{9b}"), "\u{e9}\\n\u{1f600}\\u{9b}");
+        assert_eq!(printable(crate::value::schema_text(b"T\xe4\xc3\xa9")), "T\\xe4\u{e9}");
+    }
+
+    #[test]
     fn what_makes_it_incomplete() {
         let after = |f: fn(&Report)| {
             let r = Report::default();

@@ -323,3 +323,51 @@ fn counts() {
         assert_eq!(o.pages as usize, b.len() / PAGE);
     }
 }
+
+/// Virtual tables whose definition is damaged, and some that may only be too new.
+#[test]
+fn virtual_tables() {
+    let with = |rest: &str| {
+        let t = Temp::new("virtual");
+        let sql = format!("CREATE VIRTUAL TABLE v USING {rest}").replace('\'', "''");
+        std::fs::write(
+            &t.0,
+            file(&format!(
+                "PRAGMA writable_schema = ON; CREATE TABLE t(a);
+                 INSERT INTO sqlite_schema VALUES ('table', 'v', 'v', 0, '{sql}')"
+            )),
+        )
+        .unwrap();
+        let o = check_file(&t.0).unwrap();
+        (o.errors.join("; "), o.incomplete, o.notes.join("; "), sqlite_verdict(&t.0) == Ok(vec![]))
+    };
+    for sound in ["m", "m()", "m(a, b(c), 'd')"] {
+        let (errors, incomplete, notes, _) = with(sound);
+        assert!(errors.is_empty() && incomplete && notes.contains("this virtual table was not checked"), "{notes}");
+    }
+    for bad in ["", "m(", "m(a", "m(a))", "m(a) b", "m(a 'b)", "m(a \"b)"] {
+        let (errors, _, _, theirs) = with(bad);
+        assert!(errors == "v: invalid schema entry" && !theirs, "{bad}: {errors} {theirs}");
+    }
+    for unsure in ["m($a(b)", "m($a::b", "m($a::b)"] {
+        let (errors, incomplete, notes, _) = with(unsure);
+        assert!(errors.is_empty() && incomplete && notes.contains("v: definition not understood"), "{errors} {notes}");
+    }
+}
+
+/// The last page is cut, after pages that are read together with it.
+#[test]
+fn cut_page() {
+    let b = file(
+        "CREATE TABLE t(a); WITH RECURSIVE n(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM n WHERE x < 90) INSERT INTO t SELECT zeroblob(400) FROM n",
+    );
+    let last = (b.len() / PAGE) as u32;
+    assert_eq!(b[b.len() - PAGE], 13);
+    let t = Temp::new("cut");
+    for less in [1, 10, 300] {
+        std::fs::write(&t.0, &b[..b.len() - less]).unwrap();
+        let o = check_file(&t.0).unwrap();
+        let note = format!("the file ends before the end of page {last}; what is missing was taken to be zeros");
+        assert_eq!((o.errors, o.notes, o.incomplete), (vec![], vec![note], true));
+    }
+}

@@ -228,6 +228,43 @@ fn threads() {
     }
 }
 
+/// Where memory is limited, it starts fewer threads, unless their number was given.
+#[cfg(target_os = "linux")]
+#[test]
+fn limited_memory() {
+    let (bad, good) = (missing_rows("limit"), database("limit-good", TABLE));
+    let cores = std::thread::available_parallelism().unwrap().get();
+    let default = cores.max((4 * cores).min(64)).to_string();
+    let limited = |megabytes: usize, args: &[&str]| {
+        let mut c = std::process::Command::new("sh");
+        c.args([
+            "-c",
+            "ulimit -v $0; exec \"$@\"",
+            &(megabytes << 10).to_string(),
+            env!("CARGO_BIN_EXE_sqlite-parcheck"),
+        ]);
+        let o = c.args(args).output().unwrap();
+        (o.status.code(), String::from_utf8(o.stdout).unwrap(), String::from_utf8(o.stderr).unwrap())
+    };
+    let [b, g] = [&bad, &good].map(|t| t.0.to_str().unwrap());
+    let (mut refused, mut fewer) = (0, 0);
+    for megabytes in (20..=8 * default.parse::<usize>().unwrap() + 40).step_by(20) {
+        // Never a wrong verdict, whatever happens.
+        let (code, ..) = limited(megabytes, &["-q", b]);
+        assert!(![Some(0)].contains(&code), "{megabytes} MB: {code:?}");
+        let (code, ..) = limited(megabytes, &["-q", g]);
+        assert!(![Some(1)].contains(&code), "{megabytes} MB: {code:?}");
+        let (given, out, err) = limited(megabytes, &["-j", &default, g]);
+        if err.contains("cannot start") {
+            assert_eq!((given, out.as_str()), (Some(2), ""));
+            refused += 1;
+            fewer += usize::from(code == Some(0));
+        }
+    }
+    println!("{refused} times refused, {fewer} times with fewer threads");
+    assert!(refused > 0 && fewer > 0, "{refused} {fewer}");
+}
+
 /// The same goes for names of files.
 #[cfg(unix)]
 #[test]

@@ -5,11 +5,14 @@ installed, and your database is only read, never modified.
 
 | System | File |
 |---|---|
-| Windows | `x86_64-pc-windows-msvc.zip` |
-| macOS, Apple silicon | `aarch64-apple-darwin.tar.gz` |
-| macOS, Intel | `x86_64-apple-darwin.tar.gz` |
-| Linux, x86-64 | `x86_64-unknown-linux-gnu.tar.gz` |
-| Linux, ARM64 | `aarch64-unknown-linux-gnu.tar.gz` |
+| Windows | `sqlite-parcheck-v0.1.0-x86_64-pc-windows-msvc.zip` |
+| macOS, Apple silicon | `sqlite-parcheck-v0.1.0-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `sqlite-parcheck-v0.1.0-x86_64-apple-darwin.tar.gz` |
+| Linux, x86-64* | `sqlite-parcheck-v0.1.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux, ARM64* | `sqlite-parcheck-v0.1.0-aarch64-unknown-linux-gnu.tar.gz` |
+
+\* Needs glibc 2.34 or newer, as in Ubuntu 22.04, Debian 12 and RHEL 9. For others, such as Alpine, build it from source with
+`cargo install --git https://github.com/EthernalFire58/sqlite-integrity-checker`.
 
 The programs are not signed with a paid developer certificate, so Windows and macOS may warn about an unknown
 developer. On macOS, `xattr -d com.apple.quarantine sqlite-parcheck` lifts the block. `SHA256SUMS` has the checksums,
