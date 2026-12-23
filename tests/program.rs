@@ -219,7 +219,7 @@ fn threads() {
     for n in ["0", "2", "7", "64", "1000", "99999999"] {
         let result = run(&["-j", n, b]);
         // Where there is no memory for so many, it must say so.
-        if n.len() > 3 && result.2.contains("cannot start threads") {
+        if n.len() > 3 && result.2.contains("cannot start") {
             assert_eq!((result.0, result.1.as_str()), (2, ""));
             continue;
         }

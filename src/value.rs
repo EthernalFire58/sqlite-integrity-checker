@@ -371,24 +371,25 @@ pub fn unneeded(p: &[u8], len: usize, needs: impl Fn(usize) -> bool) -> Option<V
 
 /// Splits a record into its values. The outer lifetime is that of the page buffer. Values at the places
 /// in `left_out` are missing in `p` and become empty.
-/// SQLite cannot find entries of an index if a number in their header is longer than necessary.
+/// SQLite cannot find entries of an index if a number in their header is longer than necessary, at least up to
+/// that of the last value to compare. There are `sorted` of them.
 #[allow(clippy::ptr_arg)] // Borrowed payloads must keep their own lifetime.
 pub fn decode_record<'a>(
     p: &Cow<'a, [u8]>,
     left_out: &[(usize, usize)],
-    index: bool,
+    sorted: usize,
     out: &mut Vec<Val<'a>>,
 ) -> Result<(), &'static str> {
     match p {
-        Cow::Borrowed(b) => decode(b, left_out, index, out, Cow::Borrowed),
-        Cow::Owned(b) => decode(b, left_out, index, out, |b| Cow::Owned(b.to_vec())),
+        Cow::Borrowed(b) => decode(b, left_out, sorted, out, Cow::Borrowed),
+        Cow::Owned(b) => decode(b, left_out, sorted, out, |b| Cow::Owned(b.to_vec())),
     }
 }
 
 fn decode<'p, 'a>(
     p: &'p [u8],
     mut left_out: &[(usize, usize)],
-    index: bool,
+    sorted: usize,
     out: &mut Vec<Val<'a>>,
     bytes: impl Fn(&'p [u8]) -> Cow<'a, [u8]>,
 ) -> Result<(), &'static str> {
@@ -400,12 +401,11 @@ fn decode<'p, 'a>(
     let (head, mut body) = p.split_at_checked(hdr).filter(|_| hdr > at && hdr <= MAX_HEADER).ok_or(HDR)?;
     // Where the values before this one end in the whole record.
     let mut pos = p.len() - body.len();
-    let too_long = |at: usize| index && head.get(at) == Some(&0x80);
-    if too_long(0) {
+    if sorted > 0 && head[0] == 0x80 {
         return Err(HDR);
     }
     while at < hdr {
-        if too_long(at) {
+        if out.len() < sorted && head[at] == 0x80 {
             return Err(HDR);
         }
         let t = varint(head, &mut at).ok_or(HDR)?;
@@ -521,8 +521,8 @@ mod tests {
                 let mut kept = whole.clone();
                 places.iter().rev().for_each(|&(a, b)| drop(kept.drain(a..b)));
                 let (mut all, mut some) = (vec![], vec![]);
-                decode_record(&Cow::Borrowed(&whole), &[], false, &mut all).unwrap();
-                decode_record(&Cow::Owned(kept), &places, false, &mut some).unwrap();
+                decode_record(&Cow::Borrowed(&whole), &[], 0, &mut all).unwrap();
+                decode_record(&Cow::Owned(kept), &places, 0, &mut some).unwrap();
                 let show = |v: &Val| format!("{v:?}");
                 for (i, (a, b)) in all.iter().zip(&some).enumerate() {
                     if i % 2 == 1 || needs(i) || size(i as u32 / 2) < BIG {

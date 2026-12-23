@@ -405,9 +405,13 @@ impl<V: Visit> Walk<'_, V> {
             return Ok((rowid, at.max(start + 4)));
         }
         let (p, left_out) = self.payload(no, data, &mut at, len)?;
-        // Tables have no fixed number of values.
-        let index = matches!(self.kind, Kind::Index(o) if o.fields.is_some());
-        decode_record(&p, &left_out, index, rec)?;
+        let sorted = match &self.kind {
+            Kind::Rowid => 0,
+            // Tables have no fixed number of values.
+            Kind::Index(o) if o.fields.is_none() => o.parts.len(),
+            Kind::Index(_) => usize::MAX,
+        };
+        decode_record(&p, &left_out, sorted, rec)?;
         if let Kind::Index(o) = &self.kind
             && (rec.len() < o.parts.len() || !o.more && o.fields.is_some_and(|n| n != rec.len()))
         {

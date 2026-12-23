@@ -700,6 +700,58 @@ fn long_values() {
     assert!(sound > 500 && sound < variants.len() * 3 / 4);
 }
 
+/// Numbers in the headers of records that are written with more bytes than necessary. SQLite reads them, but goes
+/// wrong with some when it compares records, so that they are not accepted where it does that.
+#[test]
+fn long_numbers_in_headers() {
+    let values: Vec<Stored> = vec![
+        (8, vec![]),
+        (9, vec![]),
+        (1, vec![5]),
+        (6, 7i64.to_be_bytes().to_vec()),
+        (7, 0.5f64.to_be_bytes().to_vec()),
+        (7, 9.5f64.to_be_bytes().to_vec()),
+        (13, vec![]),
+        (15, vec![b'x']),
+        (12, vec![]),
+        (14, vec![1]),
+    ];
+    // The number at this place gets longer: 0 is the length of the header, and the others are types.
+    let record = |fields: [&Stored; 3], place: usize, more: usize| {
+        let mut header = vec![];
+        for (i, f) in fields.iter().enumerate() {
+            header.extend(vec![0x80; if i + 1 == place { more } else { 0 }]);
+            header.push(f.0);
+        }
+        let mut r = vec![0x80; if place == 0 { more } else { 0 }];
+        r.push((header.len() + r.len() + 1) as u8);
+        r.extend(header);
+        fields.iter().for_each(|f| r.extend(&f.1));
+        r
+    };
+    let (mut same, mut stricter) = (vec![], vec![]);
+    for (key, sorted) in [("a", 1), ("a DESC", 1), ("a, b", 2), ("a DESC, b", 2)] {
+        let empty = file(0, &format!("CREATE TABLE t(a, b, c, PRIMARY KEY({key})) WITHOUT ROWID"));
+        for (x, y) in values.iter().flat_map(|x| values.iter().map(move |y| (x, y))) {
+            for (place, more, which) in (0..4).flat_map(|p| [(p, 0, 0), (p, 1, 0), (p, 1, 1), (p, 2, 0), (p, 2, 1)]) {
+                let row = |v, n| {
+                    let fields = if sorted == 2 { [&values[2], v, v] } else { [v, &values[2], v] };
+                    record(fields, place, if n == which { more } else { 0 })
+                };
+                let page = leaf_of(10, &[(&[], row(x, 0)), (&[], row(y, 1))]);
+                let what = format!("{key}: {x:?}, {y:?}, {more} more bytes at {place} in row {which}");
+                let to = if more > 0 && place <= sorted { &mut stricter } else { &mut same };
+                to.push((what, [&empty[..PAGE], &page].concat()));
+            }
+        }
+    }
+    let sound = compare(&same);
+    println!("{} variants, {sound} of them sound, and {} are not accepted", same.len(), stricter.len());
+    assert!(sound > same.len() / 4 && sound < same.len() * 3 / 4);
+    let accepted = compare_except(&stricter, |errors| errors.iter().any(|e| e.contains("malformed record header")));
+    assert_eq!(accepted, 0);
+}
+
 /// Pages that lead back to themselves, in an index whose condition cannot be computed.
 #[test]
 fn endless_index() {

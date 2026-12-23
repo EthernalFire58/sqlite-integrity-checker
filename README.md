@@ -190,6 +190,8 @@ FUZZ_SEED=42 FUZZ_ROUNDS=20000 SCHEMA_ROUNDS=2000 EXPR_ROUNDS=500000 GRAMMAR_DEP
 - The same goes for some things that SQLite never writes, but would read without complaint: a second row in the schema for
   one automatic index, index entries with a surplus value or with lengths in a longer form than necessary, and
   surplus bytes in a record.
+- It also reports damage that SQLite only notices when it looks for something else than the rows of the table: pages of an
+  index in the wrong order, and entries that equal the row only for the collation of the index, such as `ABC` for `abc`.
 - With several threads, which of two owners of the same page is named may change from run to run. The verdict does not.
 - SQLite skips the `CHECK` constraints if it opens the database read-only, as in `sqlite3 -readonly`. This program
   checks them.
