@@ -148,10 +148,12 @@ its whole kind is tested this way. That has found more than a dozen further mist
 missed.
 
 **5. Tests of the tests.** Would the tests notice if the program were wrong? [`tests/mutants.sh`](tests/mutants.sh) breaks
-the program in some 2,000 ways, one at a time, such as a `<` that becomes `<=`, and runs the tests each time. In the last
-complete run, of an earlier version, they noticed 1,770 of 2,003 changes, 144 more made the program run forever or far
-too long, and 89 went unnoticed. Most of the 89 make no difference to the result: they only change the speed, or
-remove a check that is made elsewhere as well. Some were real gaps, though, and closing them uncovered further mistakes. The
+the program in some 2,300 ways, one at a time, such as a `<` that becomes `<=`, and runs the tests each time. In the last
+complete run, they noticed 2,123 of 2,330 changes, 31 more made the program run forever or far too long, and 176 went
+unnoticed. Five of the 176 were real gaps, such as a cell that overlaps the list of cells, and there are tests for them
+now. According to a review of the list, the others do not lead to a wrong verdict: they only change the speed or a message,
+move a limit by one, make the program more cautious, remove a check that is made elsewhere as well, or concern Windows and
+databases over 1 GiB, which other tests cover. Closing such gaps has uncovered several mistakes in the program. The
 [results](https://github.com/EthernalFire58/sqlite-integrity-checker/actions/workflows/mutants.yml) list every change that
 went unnoticed.
 

@@ -889,6 +889,9 @@ fn understood_definitions() {
         ("rowid CHECK (rowid = 1)", ""),
         ("a CHECK (a = 1 OR round(a) = 7)", ""),
         ("a, FOREIGN KEY (a DESC) REFERENCES t(a)", ""),
+        ("a, generated always CHECK (generated IS NULL)", ""),
+        ("a generated always, always generated", ""),
+        ("a generated always NOT NULL", ""),
         ("a, FOREIGN KEY (a ASC) REFERENCES t(a ASC)", ""),
         ("a, FOREIGN KEY (a COLLATE nocase) REFERENCES t(a COLLATE nocase DESC)", ""),
     ];
@@ -903,6 +906,21 @@ fn understood_definitions() {
             sql
         };
         assert_eq!(verdict(&sql, &file(&sql)), Some(true), "{sql}");
+    }
+    // A number as text does not belong into a column of a numeric type, as ALWAYS is one on its own.
+    for (column, sound) in [
+        ("generated always", false),
+        ("generated generated always", true),
+        ("a always", false),
+        ("a generated always", true),
+        ("a int generated always", false),
+        ("a text generated always", true),
+        ("a generated", false),
+    ] {
+        let sql = format!(
+            "CREATE TABLE t(a); INSERT INTO t VALUES ('5'); UPDATE sqlite_schema SET sql = 'CREATE TABLE t({column})'"
+        );
+        assert_eq!(verdict(&sql, &file(&sql)), Some(sound), "{sql}");
     }
 }
 
@@ -947,11 +965,13 @@ fn long_texts_and_types() {
         for text in [format!("{:01$}", 7, length), format!("{:01$}", 7, length - 1) + "x", " ".repeat(length)] {
             for ty in ["", "INT", "REAL", "NUMERIC", "TEXT", "BLOB", "ANY"] {
                 for strict in ["", " STRICT"] {
+                    // The type that leaves the text as it is.
+                    let first = if strict.is_empty() { "" } else { "ANY" };
                     for rest in ["", " NOT NULL", " CHECK (b > 0)", ", c AS (b || 'x')", ", c INT AS (b) NOT NULL"] {
                         let sql =
                             format!("CREATE TABLE t(a INT, b {ty}{rest}){strict}").replace("c INT AS", "c TEXT AS");
                         let b = file(&format!(
-                            "CREATE TABLE t(a INT, b ANY){strict}; INSERT INTO t VALUES (1, '{text}');
+                            "CREATE TABLE t(a INT, b {first}){strict}; INSERT INTO t VALUES (1, '{text}');
                              UPDATE sqlite_schema SET sql = '{}'",
                             sql.replace('\'', "''")
                         ));

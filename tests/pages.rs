@@ -868,6 +868,15 @@ fn long_numbers_in_headers() {
             }
         }
     }
+    // Nothing is sorted by the values of other tables.
+    let empty = file(0, "CREATE TABLE t(a, b, c)");
+    for (x, y) in values.iter().flat_map(|x| values.iter().map(move |y| (x, y))) {
+        for (place, more) in (0..4).flat_map(|p| [(p, 1), (p, 2), (p, 7)]) {
+            let page = leaf_of(13, &[(&[1], record([x, y, x], place, more))]);
+            let what = format!("with rowids: {x:?}, {y:?}, {more} more bytes at {place}");
+            same.push((what, [&empty[..PAGE], &page].concat()));
+        }
+    }
     let sound = compare(&same);
     println!("{} variants, {sound} of them sound, and {} are not accepted", same.len(), stricter.len());
     assert!(sound > same.len() / 4 && sound < same.len() * 3 / 4);
@@ -918,6 +927,52 @@ fn pages_of_triggers() {
     let sound = compare(&variants);
     println!("{sound} of {}", variants.len());
     assert!(sound > 5 && sound < 15);
+}
+
+/// A leaf without cells next to one that has some, below a page with one cell.
+#[test]
+fn empty_leaves() {
+    let mut variants = vec![];
+    for (kind, sql) in [
+        (13, "CREATE TABLE t(a)"),
+        (10, "CREATE TABLE t(a PRIMARY KEY) WITHOUT ROWID"),
+        (10, "CREATE TABLE t(a, b, PRIMARY KEY (a, b)) WITHOUT ROWID"),
+    ] {
+        let empty = file(0, sql);
+        let value = |v: u8| (1, vec![v]);
+        let row = |v: u8| {
+            let n = if sql.contains("b,") { 2 } else { 1 };
+            let fields = vec![value(v); n];
+            fields
+        };
+        let page = |rows: &[u8]| {
+            let rows: Vec<_> = rows.iter().map(|&v| ([v], row(v))).collect();
+            let rows: Vec<_> = rows.iter().map(|(id, r)| (&id[..], r.iter().collect::<Vec<_>>())).collect();
+            let rows: Vec<_> = rows.iter().map(|(id, r)| (if kind == 13 { *id } else { &[] }, &r[..])).collect();
+            leaf(kind, &rows)
+        };
+        // The page above: its cell is a rowid, or an entry of its own.
+        let mut top = vec![0; PAGE];
+        let one = page(&[5]);
+        let at = get(&one, 8, 2);
+        let cell = if kind == 13 { vec![5] } else { one[at..].to_vec() };
+        let start = PAGE - 4 - cell.len();
+        (top[0], top[4]) = (kind - 8, 1);
+        set(&mut top, 5, 2, start);
+        set(&mut top, 8, 4, 4);
+        set(&mut top, 12, 2, start);
+        set(&mut top, start, 4, 3);
+        top[start + 4..].copy_from_slice(&cell);
+        for left in [&[][..], &[3], &[3, 4]] {
+            for right in [&[][..], &[7], &[7, 8]] {
+                let mut b = [&empty[..PAGE], &top, &page(left), &page(right)].concat();
+                set(&mut b, 28, 4, 4);
+                variants.push((format!("{sql}: {left:?}, {right:?}"), b));
+            }
+        }
+    }
+    // Only those with rows on both sides are sound.
+    assert_eq!(compare(&variants), 3 * 4);
 }
 
 /// Three cells that fill a page without any gap. In half of the files, the first byte of one is also the last byte
