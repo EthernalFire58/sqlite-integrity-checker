@@ -248,7 +248,7 @@ fn limited_memory() {
     };
     let [b, g] = [&bad, &good].map(|t| t.0.to_str().unwrap());
     let (mut refused, mut fewer) = (0, 0);
-    for megabytes in (20..=8 * default.parse::<usize>().unwrap() + 40).step_by(20) {
+    for megabytes in (20..=8 * default.parse::<usize>().unwrap() + 40).step_by(8) {
         // Never a wrong verdict, whatever happens.
         let (code, ..) = limited(megabytes, &["-q", b]);
         assert!(![Some(0)].contains(&code), "{megabytes} MB: {code:?}");
@@ -256,13 +256,14 @@ fn limited_memory() {
         assert!(![Some(1)].contains(&code), "{megabytes} MB: {code:?}");
         let (given, out, err) = limited(megabytes, &["-j", &default, g]);
         if err.contains("cannot start") {
-            assert_eq!((given, out.as_str()), (Some(2), ""));
+            assert!([Some(2), None].contains(&given) && out.is_empty(), "{given:?} {out}");
             refused += 1;
             fewer += usize::from(code == Some(0));
         }
     }
     println!("{refused} times refused, {fewer} times with fewer threads");
-    assert!(refused > 0 && fewer > 0, "{refused} {fewer}");
+    // Now and then, the last bit of memory is missing when a thread begins, and it aborts.
+    assert!(refused > 5 && fewer > refused / 2, "{refused} {fewer}");
 }
 
 /// The same goes for names of files.

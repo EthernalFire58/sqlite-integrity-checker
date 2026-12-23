@@ -938,3 +938,31 @@ fn halves_of_characters() {
         }
     }
 }
+
+/// Long texts are only read where they matter: a number does not belong into a numeric column as text.
+#[test]
+fn long_texts_and_types() {
+    let mut variants = vec![];
+    for length in [5, 998, 999, 1000, 1001, 3000] {
+        for text in [format!("{:01$}", 7, length), format!("{:01$}", 7, length - 1) + "x", " ".repeat(length)] {
+            for ty in ["", "INT", "REAL", "NUMERIC", "TEXT", "BLOB", "ANY"] {
+                for strict in ["", " STRICT"] {
+                    for rest in ["", " NOT NULL", " CHECK (b > 0)", ", c AS (b || 'x')", ", c INT AS (b) NOT NULL"] {
+                        let sql =
+                            format!("CREATE TABLE t(a INT, b {ty}{rest}){strict}").replace("c INT AS", "c TEXT AS");
+                        let b = file(&format!(
+                            "CREATE TABLE t(a INT, b ANY){strict}; INSERT INTO t VALUES (1, '{text}');
+                             UPDATE sqlite_schema SET sql = '{}'",
+                            sql.replace('\'', "''")
+                        ));
+                        variants.push((format!("{sql}: {length} {:?}", &text[text.len() - 3..]), b));
+                    }
+                }
+            }
+        }
+    }
+    let seen: Vec<_> = variants.par_iter().map(|(what, b)| verdict(what, b)).collect();
+    let count = |v| seen.iter().filter(|s| **s == v).count();
+    println!("{} sound, {} damaged, {} not verified", count(Some(true)), count(Some(false)), count(None));
+    assert!(count(Some(true)) > 200 && count(Some(false)) > 200);
+}

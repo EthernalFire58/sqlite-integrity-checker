@@ -22,6 +22,9 @@ use std::sync::OnceLock;
 /// Room for expressions as high as SQLite allows, and more for builds without optimization.
 const STACK: usize = if cfg!(debug_assertions) { 32 << 20 } else { 8 << 20 };
 
+/// What the threads need together besides their stacks, at the least.
+const ROOM: usize = 16 << 20;
+
 /// More take longer to start than they could ever save.
 pub const MAX_THREADS: usize = 1000;
 
@@ -33,16 +36,32 @@ pub fn start(threads: usize) -> Result<(), String> {
     // More threads than cores, as many of them wait for the disk.
     let mut n = if threads == 0 { cores.max((4 * cores).min(64)) } else { threads }.min(MAX_THREADS);
     loop {
-        match rayon::ThreadPoolBuilder::new().num_threads(n).stack_size(STACK).build() {
+        // Threads that fill the memory could not do anything.
+        let mut room: Vec<u8> = vec![];
+        let _ = room.try_reserve_exact(ROOM);
+        let room = std::hint::black_box(room);
+        let mut started = vec![];
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(n).stack_size(STACK).spawn_handler(|t| {
+            started.push(std::thread::Builder::new().stack_size(STACK).spawn(|| t.run())?);
+            Ok(())
+        });
+        let pool = pool.build();
+        drop(room);
+        let error = match pool {
             Ok(pool) => {
                 // If they have been started already, those stay.
                 let _ = POOL.set(pool);
                 return Ok(());
             }
-            // Where memory or the number of threads is limited, fewer will do.
-            Err(_) if threads == 0 && n > 1 => n /= 2,
-            Err(e) => return Err(format!("cannot start {n} threads: {e}")),
+            Err(e) => e,
+        };
+        // Those that did start end now, and only then their memory is free again.
+        started.into_iter().for_each(|t| drop(t.join()));
+        // Where memory or the number of threads is limited, fewer will do.
+        if threads > 0 || n == 1 {
+            return Err(format!("cannot start {n} threads: {error}"));
         }
+        n /= 2;
     }
 }
 
