@@ -685,7 +685,7 @@ impl Checker<'_> {
                 self.report.error(|| format!("pointer map: {e}"));
                 return;
             }
-            for (i, e) in buf[..db.usable].chunks_exact(5).enumerate() {
+            for (i, e) in buf[..db.usable].as_chunks::<5>().0.iter().enumerate() {
                 let p = m + 1 + i as u32;
                 if p > db.pages {
                     break;

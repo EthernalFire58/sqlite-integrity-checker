@@ -18,7 +18,7 @@ impl Encoding {
             Encoding::Utf16le => u16::from_le_bytes,
             Encoding::Utf16be => u16::from_be_bytes,
         };
-        let units = b.chunks_exact(2).map(|c| unit([c[0], c[1]]));
+        let units = b.as_chunks::<2>().0.iter().map(|&c| unit(c));
         let s: String = char::decode_utf16(units).map(|r| r.unwrap_or('\u{fffd}')).collect();
         Cow::Owned(s.into_bytes())
     }

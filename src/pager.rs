@@ -96,7 +96,7 @@ fn read_wal(path: &Path) -> Result<Option<Wal>, String> {
     }
     let big = magic & 1 == 1;
     let sum = |b: &[u8], mut s: (u32, u32)| {
-        for c in b.chunks_exact(8) {
+        for c in b.as_chunks::<8>().0 {
             let (x, y) = ([c[0], c[1], c[2], c[3]], [c[4], c[5], c[6], c[7]]);
             let (x, y) = if big {
                 (u32::from_be_bytes(x), u32::from_be_bytes(y))
