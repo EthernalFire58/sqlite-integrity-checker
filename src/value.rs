@@ -1,0 +1,340 @@
+//! Record format: varints, serial types, values, comparison and hashing.
+
+use crate::hash::Hash;
+use std::borrow::Cow;
+use std::cmp::Ordering;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Encoding {
+    Utf8,
+    Utf16le,
+    Utf16be,
+}
+
+impl Encoding {
+    pub fn decode<'a>(self, b: &'a [u8]) -> Cow<'a, [u8]> {
+        let unit: fn([u8; 2]) -> u16 = match self {
+            Encoding::Utf8 => return Cow::Borrowed(b),
+            Encoding::Utf16le => u16::from_le_bytes,
+            Encoding::Utf16be => u16::from_be_bytes,
+        };
+        let units = b.chunks_exact(2).map(|c| unit([c[0], c[1]]));
+        let s: String = char::decode_utf16(units).map(|r| r.unwrap_or('\u{fffd}')).collect();
+        Cow::Owned(s.into_bytes())
+    }
+
+    pub fn encode(self, s: &str) -> Vec<u8> {
+        match self {
+            Encoding::Utf8 => s.as_bytes().to_vec(),
+            Encoding::Utf16le => s.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            Encoding::Utf16be => s.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Val<'a> {
+    Null,
+    Int(i64),
+    Real(f64),
+    /// Text in the encoding of the database.
+    Text(Cow<'a, [u8]>),
+    Blob(Cow<'a, [u8]>),
+}
+
+impl Val<'_> {
+    pub fn into_owned(self) -> Val<'static> {
+        match self {
+            Val::Null => Val::Null,
+            Val::Int(i) => Val::Int(i),
+            Val::Real(r) => Val::Real(r),
+            Val::Text(t) => Val::Text(Cow::Owned(t.into_owned())),
+            Val::Blob(t) => Val::Blob(Cow::Owned(t.into_owned())),
+        }
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, Val::Null)
+    }
+
+    /// Feeds a canonical form to the hasher: numerically equal values hash alike,
+    /// because REAL columns may be stored as integers on disk.
+    #[inline]
+    pub fn hash_into(&self, h: &mut Hash) {
+        match self {
+            Val::Null => h.int(0, 0),
+            Val::Int(i) => h.int(1, *i as u64),
+            Val::Real(r) => match real_as_int(*r) {
+                Some(i) => h.int(1, i as u64),
+                None => h.int(2, r.to_bits()),
+            },
+            Val::Text(t) => h.bytes(3, t),
+            Val::Blob(t) => h.bytes(4, t),
+        }
+    }
+
+    pub fn display(&self, enc: Encoding) -> String {
+        match self {
+            Val::Null => "NULL".into(),
+            Val::Int(i) => i.to_string(),
+            Val::Real(r) => format!("{r:?}"),
+            Val::Text(t) => {
+                let s = enc.decode(t);
+                let s = String::from_utf8_lossy(&s);
+                let mut out: String = s.chars().take(40).flat_map(char::escape_debug).collect();
+                if s.chars().nth(40).is_some() {
+                    out.push('…');
+                }
+                format!("'{out}'")
+            }
+            Val::Blob(b) => {
+                let hex: String = b.iter().take(16).map(|x| format!("{x:02x}")).collect();
+                format!("x'{hex}{}'", if b.len() > 16 { "…" } else { "" })
+            }
+        }
+    }
+}
+
+/// The integer equal to `r`, if there is one in the i64 range.
+pub fn real_as_int(r: f64) -> Option<i64> {
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    ((-LIMIT..LIMIT).contains(&r) && r.trunc() == r).then_some(r as i64)
+}
+
+fn cmp_int_real(i: i64, r: f64) -> Ordering {
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    if r >= LIMIT {
+        return Ordering::Less;
+    }
+    if r < -LIMIT {
+        return Ordering::Greater;
+    }
+    let t = r.trunc();
+    i.cmp(&(t as i64)).then_with(|| 0.0f64.partial_cmp(&(r - t)).unwrap_or(Ordering::Equal))
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Coll {
+    Binary,
+    NoCase,
+    Rtrim,
+    /// An application-defined collation, or one that could not be determined.
+    Unknown(String),
+}
+
+impl Coll {
+    pub fn from_name(n: &str) -> Coll {
+        match n.to_ascii_uppercase().as_str() {
+            "BINARY" => Coll::Binary,
+            "NOCASE" => Coll::NoCase,
+            "RTRIM" => Coll::Rtrim,
+            o => Coll::Unknown(o.to_string()),
+        }
+    }
+
+    /// `None` when the order cannot be known.
+    pub fn cmp(&self, a: &[u8], b: &[u8], enc: Encoding) -> Option<Ordering> {
+        if a == b {
+            return Some(Ordering::Equal);
+        }
+        Some(match self {
+            Coll::Binary => a.cmp(b),
+            Coll::NoCase => nocase(&enc.decode(a), &enc.decode(b)),
+            Coll::Rtrim => rtrim(&enc.decode(a)).cmp(rtrim(&enc.decode(b))),
+            Coll::Unknown(_) => return None,
+        })
+    }
+}
+
+fn rtrim(b: &[u8]) -> &[u8] {
+    &b[..b.iter().rposition(|&c| c != b' ').map_or(0, |i| i + 1)]
+}
+
+/// Same rules as sqlite3StrNICmp followed by a length comparison: ASCII only, stops at NUL.
+fn nocase(a: &[u8], b: &[u8]) -> Ordering {
+    for (x, y) in a.iter().zip(b) {
+        let (x, y) = (x.to_ascii_lowercase(), y.to_ascii_lowercase());
+        if x != y {
+            return x.cmp(&y);
+        }
+        if x == 0 {
+            break;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Compares in SQLite's order: NULL, numbers, text, blobs.
+pub fn compare(a: &Val, b: &Val, coll: &Coll, enc: Encoding) -> Option<Ordering> {
+    use Val::*;
+    fn class(v: &Val) -> u8 {
+        match v {
+            Null => 0,
+            Int(_) | Real(_) => 1,
+            Text(_) => 2,
+            Blob(_) => 3,
+        }
+    }
+    Some(match (a, b) {
+        (Int(x), Int(y)) => x.cmp(y),
+        (Real(x), Real(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (Int(x), Real(y)) => cmp_int_real(*x, *y),
+        (Real(x), Int(y)) => cmp_int_real(*y, *x).reverse(),
+        (Text(x), Text(y)) => return coll.cmp(x, y, enc),
+        (Blob(x), Blob(y)) => x.cmp(y),
+        _ => class(a).cmp(&class(b)),
+    })
+}
+
+pub fn be(b: &[u8], at: usize, n: usize) -> Option<u64> {
+    Some(b.get(at..at.checked_add(n)?)?.iter().fold(0, |a, &x| a << 8 | u64::from(x)))
+}
+
+pub fn be16(b: &[u8], at: usize) -> Option<usize> {
+    be(b, at, 2).map(|v| v as usize)
+}
+
+pub fn be32(b: &[u8], at: usize) -> Option<u32> {
+    be(b, at, 4).map(|v| v as u32)
+}
+
+#[inline]
+pub fn varint(b: &[u8], at: &mut usize) -> Option<u64> {
+    match b.get(*at) {
+        Some(&c) if c < 0x80 => {
+            *at += 1;
+            Some(u64::from(c))
+        }
+        _ => long_varint(b, at),
+    }
+}
+
+fn long_varint(b: &[u8], at: &mut usize) -> Option<u64> {
+    let mut r = 0u64;
+    for i in 0..9 {
+        let c = *b.get(*at)?;
+        *at += 1;
+        if i == 8 {
+            return Some(r << 8 | u64::from(c));
+        }
+        r = r << 7 | u64::from(c & 0x7f);
+        if c < 0x80 {
+            break;
+        }
+    }
+    Some(r)
+}
+
+/// Splits a record into its values. The outer lifetime is that of the page buffer.
+#[allow(clippy::ptr_arg)] // Borrowed payloads must keep their own lifetime.
+pub fn decode_record<'a>(p: &Cow<'a, [u8]>, out: &mut Vec<Val<'a>>) -> Result<(), &'static str> {
+    const HDR: &str = "malformed record header";
+    out.clear();
+    let mut at = 0;
+    let hdr = usize::try_from(varint(p, &mut at).ok_or(HDR)?).map_err(|_| HDR)?;
+    if hdr < at || hdr > p.len() {
+        return Err(HDR);
+    }
+    let head = &p[..hdr];
+    let mut body = hdr;
+    while at < hdr {
+        let t = varint(head, &mut at).ok_or(HDR)?;
+        let len = match t {
+            0 | 8 | 9 => 0,
+            1..=4 => t as usize,
+            5 => 6,
+            6 | 7 => 8,
+            10 | 11 => return Err("reserved serial type in record"),
+            _ => usize::try_from((t - 12) / 2).map_err(|_| HDR)?,
+        };
+        let end = body.checked_add(len).filter(|&e| e <= p.len()).ok_or("record extends past its payload")?;
+        let int = || be(p, body, len).unwrap_or(0);
+        out.push(match t {
+            0 => Val::Null,
+            1..=6 => {
+                let shift = 64 - 8 * len as u32;
+                Val::Int(((int() << shift) as i64) >> shift)
+            }
+            7 => {
+                let r = f64::from_bits(int());
+                if r.is_nan() { Val::Null } else { Val::Real(r) }
+            }
+            8 => Val::Int(0),
+            9 => Val::Int(1),
+            _ => {
+                let bytes = match p {
+                    Cow::Borrowed(b) => Cow::Borrowed(&b[body..end]),
+                    Cow::Owned(v) => Cow::Owned(v[body..end].to_vec()),
+                };
+                if t & 1 == 1 { Val::Text(bytes) } else { Val::Blob(bytes) }
+            }
+        });
+        body = end;
+    }
+    if body != p.len() {
+        return Err("record size does not match its payload");
+    }
+    Ok(())
+}
+
+/// Whether every SQLite version converts this decimal number to the same float. Long ones
+/// are only approximated, in ways that have changed over time.
+pub fn portable_decimal(s: &str) -> bool {
+    let (mantissa, exp) = s.trim().split_once(['e', 'E']).unwrap_or((s.trim(), "0"));
+    mantissa.bytes().filter(u8::is_ascii_digit).count() <= 15 && exp.parse::<i32>().is_ok_and(|e| (-7..=7).contains(&e))
+}
+
+/// Converts text to a number the way column affinity does, if it looks like one entirely.
+pub fn text_to_number(utf8: &[u8]) -> Option<Val<'static>> {
+    let s = std::str::from_utf8(utf8).ok()?;
+    let s = s.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if !digits.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        || !digits.contains(|c: char| c.is_ascii_digit())
+        || digits.contains(|c: char| !matches!(c, '0'..='9' | '.' | 'e' | 'E' | '+' | '-'))
+    {
+        return None;
+    }
+    if let Ok(i) = s.parse::<i64>() {
+        return Some(Val::Int(i));
+    }
+    let r: f64 = s.parse().ok()?;
+    if !r.is_finite() {
+        return None;
+    }
+    Some(real_as_int(r).map_or(Val::Real(r), Val::Int))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varints() {
+        let mut at = 0;
+        assert_eq!(varint(&[0x81, 0x00], &mut at), Some(128));
+        at = 0;
+        assert_eq!(varint(&[0xff; 9], &mut at), Some(u64::MAX));
+        at = 0;
+        assert_eq!(varint(&[0x81], &mut at), None);
+    }
+
+    #[test]
+    fn mixed_number_order() {
+        let c = |a, b| compare(&a, &b, &Coll::Binary, Encoding::Utf8).unwrap();
+        assert_eq!(c(Val::Int(i64::MAX), Val::Real(9.223_372_036_854_776e18)), Ordering::Less);
+        assert_eq!(c(Val::Int(1), Val::Real(1.5)), Ordering::Less);
+        assert_eq!(c(Val::Int(-1), Val::Real(-1.5)), Ordering::Greater);
+        assert_eq!(c(Val::Real(2.0), Val::Int(2)), Ordering::Equal);
+    }
+
+    #[test]
+    fn numeric_text() {
+        assert!(matches!(text_to_number(b" 12 "), Some(Val::Int(12))));
+        assert!(matches!(text_to_number(b"1.5e3"), Some(Val::Int(1500))));
+        assert!(matches!(text_to_number(b".5"), Some(Val::Real(_))));
+        for bad in [&b"0x10"[..], b"", b".", b"1a", b"inf", b"nan", b"1e", b"--1"] {
+            assert!(text_to_number(bad).is_none(), "{bad:?}");
+        }
+    }
+}

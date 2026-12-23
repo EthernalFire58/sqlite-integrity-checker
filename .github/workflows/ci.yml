@@ -1,0 +1,54 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release
+      # Databases over 1 GiB.
+      - run: cargo test --release --test sound -- --ignored
+      # New random cases on every run; the seed is in the log.
+      - name: More fuzzing
+        shell: bash
+        env:
+          FUZZ_SEED: ${{ github.run_number }}
+          FUZZ_ROUNDS: 5000
+          SCHEMA_ROUNDS: 1000
+        run: cargo test --release --test corrupt --test random_schema -- --nocapture
+      - name: Program
+        shell: bash
+        run: |
+          cargo build --release
+          target/release/sqlite-parcheck --version
+          python3 -c "import sqlite3; c = sqlite3.connect('demo.db'); c.execute('CREATE TABLE t(a, b UNIQUE)'); c.executemany('INSERT INTO t VALUES(?, ?)', ((i, str(i)) for i in range(200000))); c.commit()"
+          target/release/sqlite-parcheck demo.db
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo clippy --release --all-targets -- -D warnings
+
+  # The oldest Rust version promised in Cargo.toml, and a 32-bit system.
+  old-and-small:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y gcc-multilib
+      - run: rustup toolchain install 1.89 --profile minimal --target i686-unknown-linux-gnu
+      - run: cargo +1.89 test --release
+      - run: cargo +1.89 test --release --target i686-unknown-linux-gnu

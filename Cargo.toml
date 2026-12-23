@@ -1,0 +1,23 @@
+[package]
+name = "sqlite-parcheck"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Multi-core integrity checker for SQLite database files"
+license = "MIT"
+keywords = ["sqlite", "integrity", "parallel", "corruption"]
+categories = ["command-line-utilities", "database"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+rayon = "1.12"
+
+[dev-dependencies]
+# Only used by the tests, as the reference implementation to compare against.
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
