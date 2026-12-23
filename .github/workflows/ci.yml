@@ -15,7 +15,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # Windows takes long for the many small files.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v5
       - run: cargo test --release
