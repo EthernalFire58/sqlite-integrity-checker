@@ -2,7 +2,7 @@
 
 Finds corruption in SQLite database files, like `PRAGMA integrity_check`, but **on all CPU cores**
 and with a faster method. On a 477 MB database with two indexes it takes 0.16 seconds on 4 cores, where
-SQLite takes 7 to 10 seconds.
+SQLite takes 5 to 8 seconds.
 
 - **Read-only.** It never writes to your database.
 - **The same verdict as SQLite**, and an honest "I could not check this" where it has none. This is tested against
@@ -55,12 +55,12 @@ Measured on 4 cores, with the files already in memory. "Tuned" is SQLite with a 
 
 | Database | sqlite-parcheck, 1 thread | sqlite-parcheck, 4 threads | SQLite 3.55.0 | SQLite, tuned |
 |---|---|---|---|---|
-| 477 MB, large table with two indexes | 0.63 s | 0.16 s | 10.07 s | 6.99 s |
-| 174 MB, `WITHOUT ROWID` table | 0.53 s | 0.13 s | 5.11 s | 3.90 s |
-| 88 MB, many small tables | 0.35 s | 0.09 s | 0.47 s | 0.45 s |
-| 510 MB, large blobs | 0.12 s | 0.04 s | 0.14 s | 0.07 s |
+| 477 MB, large table with two indexes | 0.63 s | 0.16 s | 7.51 s | 5.14 s |
+| 174 MB, `WITHOUT ROWID` table | 0.52 s | 0.16 s | 4.54 s | 3.82 s |
+| 88 MB, many small tables | 0.38 s | 0.11 s | 0.47 s | 0.46 s |
+| 510 MB, large blobs | 0.12 s | 0.05 s | 0.14 s | 0.06 s |
 
-The times of SQLite varied by some 30% between runs on this machine.
+These are medians of several runs. On this shared machine, the times varied by up to 30% from day to day.
 
 There are two reasons. For every row, SQLite searches every index for the matching entry. This program reads the table
 and the index once each and compares checksums of their contents, and only if those differ does it look for the rows.
@@ -119,9 +119,9 @@ about 5 minutes and runs on GitHub for every change to this repository, where yo
 [its output](https://github.com/EthernalFire58/sqlite-integrity-checker/actions).
 
 **2. Random damage.** The sound ones among these databases get random bytes overwritten, or letters of their definitions
-replaced, and both programs judge them again. 6 runs of the current version made 1,379,520 such files. SQLite
-found 702,921 of them damaged. This program called 507,410 of those damaged and 195,511 not completely checked,
-and none sound. It also reported 6,896 files that SQLite accepts, many of them for pages that nothing uses.
+replaced, and both programs judge them again. Twenty runs made 4,598,400 such files. SQLite
+found 2,341,033 of them damaged. This program called 1,688,327 of those damaged and 652,706 not completely checked, and
+none sound. It also reported 23,076 files that SQLite accepts, three quarters of them for pages that nothing uses.
 
 **3. Random databases.** Tables, indexes, constraints and data made up at random, sound and damaged. Also random SQL
 expressions, half of them broken: they must be accepted by both or by none, and have the same value in both.
