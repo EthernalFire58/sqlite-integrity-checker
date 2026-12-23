@@ -130,8 +130,8 @@ about 5 minutes and runs on GitHub for every change to this repository, where yo
 
 **2. Random damage.** The sound ones among these databases get random bytes overwritten, or letters of their definitions
 replaced, and both programs judge them again. Twenty runs of the current version made 4,596,400 such files.
-SQLite found 2,338,997 of them damaged. This program called 1,682,555 of those damaged and 656,442 not completely checked,
-and none sound. It also reported 2,521 files that SQLite accepts, two thirds of them for a freelist that SQLite did not look at.
+SQLite found 2,340,684 of them damaged. This program called 1,683,930 of those damaged and 656,754 not completely checked,
+and none sound. It also reported 2,513 files that SQLite accepts, two thirds of them for a freelist that SQLite did not look at.
 
 **3. Random databases.** Tables, indexes, constraints and data made up at random, sound and damaged. Also random SQL
 expressions, half of them broken: they must be accepted by both or by none, and have the same value in both.
@@ -141,7 +141,7 @@ limits: every value of each number in the page headers of a small database, of e
 each byte of the file header; all records of up to four bytes, from 13 bytes that mean something there; all ways to
 store some values, in columns of all types; all orders and names of some definitions; every byte of small write-ahead
 logs. And in more than 85 places of the definitions of tables, indexes, views and triggers, all sequences of up to three
-or four words, from some 10 to 40 for each place, and each of SQLite's 147 keywords in 59 places. That makes 345,000
+or four words, from some 10 to 40 for each place, and each of SQLite's 147 keywords in 59 places. That makes nearly 360,000
 files and 7.1 million definitions, and the verdict must be that of SQLite each time, apart from a few kinds of damage
 that SQLite overlooks. For defaults, columns and keys, the meaning is compared, too. When random damage finds a mistake,
 its whole kind is tested this way. That has found more than a dozen further mistakes that millions of random files had
