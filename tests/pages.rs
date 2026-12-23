@@ -920,6 +920,47 @@ fn pages_of_triggers() {
     assert!(sound > 5 && sound < 15);
 }
 
+/// Three cells that fill a page without any gap. In half of the files, the first byte of one is also the last byte
+/// of the list of cells before it, and every other number fits.
+#[test]
+fn cell_in_the_list_of_cells() {
+    let empty = file(0, "CREATE TABLE t(a)");
+    let mut variants = vec![];
+    for overlap in [1, 0] {
+        for length in 20..=116 {
+            let first = 14 - overlap;
+            let starts = [first, first + 2 + length, 256 + length, PAGE];
+            let mut page = vec![0; PAGE];
+            (page[0], page[4]) = (13, 3);
+            set(&mut page, 5, 2, first);
+            for (i, at) in starts[..3].iter().enumerate() {
+                set(&mut page, 8 + 2 * i, 2, *at);
+                // The length, in two bytes if necessary, the rowid, and a record with one blob.
+                let size = starts[i + 1] - at;
+                let (n, mut cell) = match size - 2 {
+                    n if n < 128 => (n, vec![n as u8]),
+                    _ => (size - 3, vec![0x80 | ((size - 3) >> 7) as u8, (size - 3) as u8 & 127]),
+                };
+                cell.push(i as u8 + 1);
+                match 2 * (n - 2) + 12 {
+                    t if t < 128 => cell.extend([2, t as u8]),
+                    t => {
+                        let t = t - 2;
+                        cell.extend([3, 0x80 | (t >> 7) as u8, t as u8 & 127]);
+                    }
+                }
+                if i == 0 && overlap == 1 {
+                    assert_eq!(cell[0], (starts[2] & 255) as u8);
+                }
+                page[*at..at + cell.len()].copy_from_slice(&cell);
+            }
+            variants.push((format!("{overlap} bytes in common, length {length}"), [&empty[..PAGE], &page].concat()));
+        }
+    }
+    let (common, apart) = variants.split_at(variants.len() / 2);
+    assert_eq!((compare(common), compare(apart)), (0, apart.len()));
+}
+
 /// Thousands of cells at the same place, whose header takes long to read.
 #[test]
 fn many_cells_at_one_place() {
