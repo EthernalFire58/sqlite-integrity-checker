@@ -62,6 +62,14 @@ jobs:
       - uses: actions/attest-build-provenance@v3
         with:
           subject-path: files/sqlite-parcheck-*
-      - run: gh release create "$GITHUB_REF_NAME" files/* --title "$GITHUB_REF_NAME" --notes-file .github/release-notes.md
+      # The release exists already if the tag was made on the website, together with it.
+      - run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null; then
+            gh release upload "$GITHUB_REF_NAME" files/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file .github/release-notes.md \
+              --prerelease=false --latest
+          else
+            gh release create "$GITHUB_REF_NAME" files/* --title "$GITHUB_REF_NAME" --notes-file .github/release-notes.md
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
