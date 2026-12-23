@@ -548,7 +548,7 @@ fn meaning_of_keys() {
 fn meaning_of_columns() {
     use crate::expr::Affinity;
     use crate::schema::Generated;
-    let words = "INTEGER|INT|TEXT|'q'|\"REAL\"|[BLOB]|GENERATED|ALWAYS|\"ALWAYS\"|\"\"|''|AS (1)|NOT NULL|PRIMARY KEY|DESC|UNIQUE|DEFAULT 1|\
+    let words = "INTEGER|\"INTEGER\"|INT|TEXT|'q'|\"REAL\"|[BLOB]|GENERATED|ALWAYS|\"ALWAYS\"|\"\"|''|AS (1)|NOT NULL|PRIMARY KEY|DESC|UNIQUE|DEFAULT 1|\
                  /**/|COLLATE rtrim|STORED|(1)|ANY|CHAR";
     let words: Vec<&str> = words.split('|').map(str::trim).collect();
     let templates =
@@ -613,7 +613,10 @@ fn meaning_of_columns() {
                     Generated::Stored => 3,
                 };
                 let pk = ours.rowid_alias.is_some() || ours.constraints.iter().any(|k| k.primary);
-                let here = (a.strict_type.clone(), a.not_null, pk, hidden, ours.rowid_alias.is_some());
+                // Of a type in quotes with more behind it, nothing else is known here.
+                let known = !a.strict_type.is_empty() || n < 2;
+                let ty = if known { a.strict_type.clone() } else { theirs.0.clone() };
+                let here = (ty, a.not_null, pk, hidden, ours.rowid_alias.is_some());
                 compared += 1;
                 if here != theirs || name != affinity {
                     wrong.push(format!("{sql}: here {here:?} {name:?}, SQLite {theirs:?} {affinity:?}"));

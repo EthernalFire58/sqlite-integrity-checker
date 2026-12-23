@@ -61,15 +61,21 @@ fn verdicts() {
     assert_eq!(run(&["-a", p]).0, 0);
     assert_eq!(run(&["--accept-notes", b]).0, 1);
 
-    // What is missing could be anything.
+    // The last page is cut short, but nothing uses it.
     let cut =
         database("cut", &format!("{TABLE} CREATE TABLE u(x); INSERT INTO u VALUES (zeroblob(9999)); DROP TABLE u;"));
     let len = std::fs::metadata(&cut.0).unwrap().len();
     std::fs::File::options().write(true).open(&cut.0).unwrap().set_len(len - 100).unwrap();
     let c = cut.0.to_str().unwrap();
+    assert_eq!(run(&["-q", c]), (0, String::new(), String::new()));
+    // Here, what is missing could be anything.
+    let cut = database("cut", &format!("{TABLE} CREATE TABLE u(x); INSERT INTO u VALUES (zeroblob(200));"));
+    let len = std::fs::metadata(&cut.0).unwrap().len();
+    std::fs::File::options().write(true).open(&cut.0).unwrap().set_len(len - 100).unwrap();
+    let c = cut.0.to_str().unwrap();
     let (code, out, _) = run(&[c]);
     assert!(code == 2 && out.contains(": note: the file ends before the end of page "), "{out}");
-    assert_eq!(run(&["-a", "-q", c]).0, 0);
+    assert_eq!(run(&["-a", "-q", c]), (0, String::new(), String::new()));
 
     // The worst of several files counts, in any order.
     assert_eq!([run(&[g, b, g]).0, run(&[b, p]).0, run(&[p, b]).0], [1, 2, 2]);
@@ -219,5 +225,35 @@ fn threads() {
         }
         assert_eq!(result, one);
         assert_eq!(run(&["-q", "-j", n, g]), (0, String::new(), String::new()));
+    }
+}
+
+/// The same goes for names of files.
+#[cfg(unix)]
+#[test]
+fn files_with_control_characters() {
+    let good = database("newline", TABLE);
+    let odd = format!("{}\nother.db: ok\x1b[31m", good.0.display());
+    std::fs::copy(&good.0, &odd).unwrap();
+    let (code, out, _) = run(&[&odd]);
+    std::fs::remove_file(&odd).unwrap();
+    assert!(code == 0 && out.lines().count() == 1 && !out.contains('\x1b') && out.contains("\\nother.db"), "{out}");
+    let (code, _, err) = run(&[&odd]);
+    assert!(code == 2 && err.lines().count() == 1, "{err}");
+}
+
+/// Whichever thread finds an error first, the output stays the same.
+#[test]
+fn stable_output() {
+    let t = database(
+        "stable",
+        "PRAGMA ignore_check_constraints = 1; CREATE TABLE t(a CHECK (a > 0), b CHECK (b > 0));
+         WITH RECURSIVE n(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM n WHERE x < 15000) INSERT INTO t SELECT -x, -x FROM n;
+         CREATE INDEX i ON t(a); CREATE INDEX j ON t(b);",
+    );
+    let f = t.0.to_str().unwrap();
+    let first = run(&["-j1", "-m10000", f]);
+    for n in 1..20 {
+        assert_eq!(run(&[&format!("--threads={n}"), "--max-errors=10000", f]), first);
     }
 }

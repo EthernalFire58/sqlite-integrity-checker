@@ -1,15 +1,15 @@
 //! Thread-safe collection of findings.
 
 use crate::value::raw_byte;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, BinaryHeap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-/// Enough to print a stable, sorted selection without letting a ruined file exhaust memory.
-const KEEP: u64 = 10_000;
+/// The first ones in alphabetical order are kept, without letting a ruined file exhaust memory.
+const KEEP: usize = 10_000;
 
 /// Names come from the file: they must not end the line or control the terminal.
-fn printable(msg: String) -> String {
+pub fn printable(msg: String) -> String {
     if !msg.contains(|c: char| c.is_control() || raw_byte(c).is_some()) {
         return msg;
     }
@@ -24,7 +24,7 @@ fn printable(msg: String) -> String {
 #[derive(Default)]
 pub struct Report {
     count: AtomicU64,
-    errors: Mutex<Vec<String>>,
+    errors: Mutex<BinaryHeap<String>>,
     notes: Mutex<BTreeSet<String>>,
     incomplete: AtomicBool,
 }
@@ -35,9 +35,13 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl Report {
     pub fn error(&self, msg: impl FnOnce() -> String) {
-        if self.count.fetch_add(1, Relaxed) < KEEP {
-            let msg = printable(msg());
-            lock(&self.errors).push(msg);
+        self.count.fetch_add(1, Relaxed);
+        let msg = printable(msg());
+        let mut kept = lock(&self.errors);
+        if kept.len() < KEEP {
+            kept.push(msg);
+        } else if let Some(mut last) = kept.peek_mut().filter(|last| msg < **last) {
+            *last = msg;
         }
     }
 
@@ -75,8 +79,7 @@ impl Report {
     }
 
     pub fn finish(self) -> (u64, Vec<String>, Vec<String>) {
-        let mut e = self.errors.into_inner().unwrap_or_else(|e| e.into_inner());
-        e.sort();
+        let e = self.errors.into_inner().unwrap_or_else(|e| e.into_inner()).into_sorted_vec();
         let n = self.notes.into_inner().unwrap_or_else(|e| e.into_inner());
         (self.count.into_inner(), e, n.into_iter().collect())
     }
@@ -90,9 +93,12 @@ mod tests {
     fn keeps_a_limited_number() {
         for n in [0, 1, KEEP - 1, KEEP, KEEP + 1, KEEP + 50] {
             let r = Report::default();
-            (0..n).for_each(|i| r.error(|| i.to_string()));
+            // In any order, the same ones are kept.
+            (0..n).for_each(|i| r.error(|| format!("{:06}", (i * 7919 + 13) % n)));
             let (count, errors, notes) = r.finish();
-            assert_eq!((count, errors.len() as u64, notes.len()), (n, n.min(KEEP), 0));
+            let first: Vec<_> = (0..n.min(KEEP)).map(|i| format!("{i:06}")).collect();
+            assert_eq!((count, notes.len()), (n as u64, 0));
+            assert!(errors == first);
         }
     }
 

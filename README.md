@@ -34,10 +34,10 @@ my.db: CORRUPT, 2 errors
 
 | Option | Meaning |
 |---|---|
-| `-q`, `--quiet` | print only problems |
+| `-q`, `--quiet` | print only problems; with `-a`, not the notes either |
 | `-a`, `--accept-notes` | exit with 0 even if something could not be checked |
 | `-m N`, `--max-errors N` | errors to print per file (default: 100, at most 10,000) |
-| `-j N`, `--threads N` | number of threads (default: 4 per core, as some wait for the disk, but at most 64) |
+| `-j N`, `--threads N` | number of threads (default: 4 per core, as some wait for the disk, up to 64, or 1 per core if that is more) |
 
 | Exit status | Meaning |
 |---|---|
@@ -93,10 +93,13 @@ If any of this occurs in a database, the output has a `note:` that says so, and 
 - Defaults and expressions with numbers that not every version of SQLite rounds the same way: integers beyond 64 bits,
   and floating-point numbers with many digits or large exponents, such as `1e10`
 - Generated columns that depend on each other in chains of more than 1,000, or in more than 10,000 steps
-- A last page that is cut off in the middle
+- Typed generated columns and constant parts of expressions where SQLite itself could stop with an error instead of a
+  verdict, such as `json_extract()` of something that is no JSON
+- A last page that is cut off in the middle, unless nothing uses it
 
-Refused: encrypted databases, and files with an unfinished transaction (a "hot journal"), which SQLite has to roll back
-first, and an empty file with a write-ahead log next to it, which SQLite would delete.
+Refused: encrypted databases; files with a rollback journal of an unfinished transaction next to them, which SQLite has
+to roll back first; and files with a write-ahead log that does not fit: that of an empty file, which SQLite would delete,
+one with another page size, or one that is a symbolic link.
 
 Indexes are compared by the sum of a 64-bit hash per row. That a difference goes unnoticed is possible in theory
 only, with odds of about 1 in 2<sup>64</sup>. The hash does not protect against someone who crafts a file to deceive
@@ -115,8 +118,8 @@ collection of damaged databases that its developers keep from fuzzing. Then it c
 |---|---|---|
 | damaged | damaged | 15,840 |
 | damaged | could not be checked completely | 1,243 |
-| sound | sound | 12,407 |
-| sound | could not be checked completely | 98 |
+| sound | sound | 12,401 |
+| sound | could not be checked completely | 104 |
 | sound | virtual tables not checked | 5,027 |
 | sound | an unused page, which SQLite's tests had set aside for locks | 37 |
 | | **Differ** | **0** |
@@ -153,11 +156,15 @@ remove a check that is made elsewhere as well. Some were real gaps, though, and 
 went unnoticed.
 
 **6. An independent hunt.** Tests written by the author of a program share the author's blind spots. So before the first
-release, four AI agents that had not written the code each tried to find files on which the two programs disagree. They
-found about 30 mistakes that all of the above had missed. The worst ones called a damaged database sound: when the file
-was opened through a symbolic link, its write-ahead log was ignored, and so was a log that could not be read. Others
-called a sound database corrupt, for example when old programs had written names in another character set than UTF-8, or
-they made the program hang or crash. All of them are fixed, and tests of their kind belong to the ones above now.
+release, AI agents that had not written the code tried to find files on which the two programs disagree, or other
+faults. Four of them found about 30 mistakes that all of the above had missed. The worst ones called a damaged database
+sound: when the file was opened through a symbolic link, its write-ahead log was ignored, and so was a log that could not
+be read. Others called a sound database corrupt, for example when old programs had written names in another character set
+than UTF-8, or they made the program hang or crash. Three more agents then went over the corrected program with some
+900,000 files, and still found about ten wrong verdicts, nearly all of them for definitions or records that SQLite would
+hardly ever write. One of them, a false alarm for common databases, was new: a correction had brought it in. The most
+serious of the others called a database sound at which SQLite stops with an error, because of a generated column with
+broken JSON. All of these are fixed, and tests of their kind belong to the ones above now.
 
 These tests have found many mistakes while this program was written, and all that were found are fixed. No test can prove
 that none are left. If you find a database where SQLite and this program disagree, please
@@ -180,7 +187,10 @@ FUZZ_SEED=42 FUZZ_ROUNDS=20000 SCHEMA_ROUNDS=2000 EXPR_ROUNDS=500000 GRAMMAR_DEP
 - This program is sometimes stricter: it goes on where SQLite stops looking, for example for unused pages when the
   first entry of the schema is a view. It also reports value types that the file format reserves, and damage in the
   index of an empty table.
-- The same goes for a second row in the schema for one automatic index, which only editing the schema by hand can cause.
+- The same goes for some things that SQLite never writes, but would read without complaint: a second row in the schema for
+  one automatic index, index entries with a surplus value or with lengths in a longer form than necessary, and
+  surplus bytes in a record.
+- With several threads, which of two owners of the same page is named may change from run to run. The verdict does not.
 - SQLite skips the `CHECK` constraints if it opens the database read-only, as in `sqlite3 -readonly`. This program
   checks them.
 - The reference is SQLite 3.55.0.

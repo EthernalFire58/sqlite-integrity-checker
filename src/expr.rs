@@ -714,6 +714,11 @@ const FUNCTIONS: &str = "-> 2 2 ->> 2 2 abs 1 1 acos 1 1 acosh 1 1 asin 1 1 asin
     load_extension - - match 2 n nth_value - - ntile - - percent_rank - - rank - - row_number - - \
     sqlite_log - - string_agg - - sum - - total - -";
 
+/// Functions that may stop with an error instead of a result, besides those of JSON: for dates, because
+/// 'now' is forbidden here.
+const RAISING: &str = "-> ->> zeroblob unistr match date time datetime julianday unixepoch strftime timediff printf \
+    format replace";
+
 /// Whether SQLite accepts the call; `None` if it has no such function.
 fn call_allowed(name: &str, args: usize, place: Place) -> Option<bool> {
     let words: Vec<&str> = FUNCTIONS.split_ascii_whitespace().collect();
@@ -745,10 +750,10 @@ impl Ast {
             },
             Ast::Now => return (s.place == Place::Check).then_some(Expr::Opaque(None, vec![])),
             Ast::Var | Ast::Rare | Ast::Query => return None,
-            // Not where it is used as a value, but SQLite only notices that later, if at all.
+            // Not where it is used as a value, but SQLite only notices that when it wants to compute it.
             Ast::Vector(v) => {
                 let parts: Option<Vec<_>> = v.iter().map(|x| x.resolve(s)).collect();
-                Expr::Opaque(None, parts?)
+                Expr::Opaque(Some(ROW_VALUE.into()), parts?)
             }
             Ast::Name(n, q) => match column(n) {
                 Some(c) => c,
@@ -847,7 +852,7 @@ impl Ast {
                         }
                         return Some(Expr::Case(None, arms, other));
                     }
-                    f if f.starts_with("json") || ["zeroblob", "unistr", "match"].contains(&f) => Func::Raises,
+                    f if f.starts_with("json") || RAISING.split(' ').any(|r| r == f) => Func::Raises,
                     _ => return Some(Expr::Opaque(None, list)),
                 };
                 Expr::Call(f, list, coll)
@@ -970,6 +975,20 @@ impl Ast {
 
 /// Stands for a collation that depends on what is inside an expression.
 const DUG_OUT: &str = "";
+/// Stands for the name of a function where a row value is no row value any more.
+const ROW_VALUE: &str = "";
+
+/// For what depends on no row.
+struct NoRow;
+
+impl Row for NoRow {
+    fn col(&self, _: usize) -> Result<Val<'_>, Unsure> {
+        Err(Unsure)
+    }
+    fn rowid(&self) -> Val<'_> {
+        Val::Null
+    }
+}
 
 pub fn is_rowid(name: &str) -> bool {
     ["rowid", "oid", "_rowid_"].iter().any(|r| name.eq_ignore_ascii_case(r))
@@ -1179,7 +1198,7 @@ impl Expr {
     }
 
     /// Whether SQLite could stop with an error instead of a value.
-    fn may_fail(&self) -> bool {
+    pub fn may_fail(&self) -> bool {
         use Func::{Abs, Glob, Like, Raises};
         match self {
             Expr::Opaque(Some(_), _) | Expr::Call(Abs | Glob | Like | Raises, ..) => true,
@@ -1189,6 +1208,16 @@ impl Expr {
             Expr::Bin(_, a, b) | Expr::Cmp(_, a, b, _) => a.may_fail() || b.may_fail(),
             e => e.children().into_iter().any(Expr::may_fail),
         }
+    }
+
+    /// Whether SQLite could fail with this even if no row gets that far: it refuses to prepare it, or
+    /// computes what is constant beforehand.
+    pub fn always_fails(&self, enc: Encoding) -> bool {
+        let varies = |e: &Expr| matches!(e, Expr::Col(_) | Expr::Rowid);
+        self.any(&|e| match e {
+            Expr::Opaque(Some(f), _) if f == ROW_VALUE => true,
+            e => e.may_fail() && !e.any(&varies) && e.eval(&NoRow, enc).is_err(),
+        })
     }
 
     /// The height of the tree, and how many nodes it has.
@@ -1231,7 +1260,7 @@ impl Expr {
 
     pub fn unknown_function(&self) -> Option<&str> {
         match self {
-            Expr::Opaque(Some(f), _) => Some(f),
+            Expr::Opaque(Some(f), _) if f != ROW_VALUE => Some(f),
             e => e.children().into_iter().find_map(Expr::unknown_function),
         }
     }
@@ -1301,8 +1330,10 @@ impl Expr {
             Expr::In(a, list, rule) => {
                 let x = a.eval(row, enc)?;
                 let mut res = Some(false);
-                for y in list {
+                for (i, y) in list.iter().enumerate() {
                     match rule.test(Cmp::Eq, &x, &y.eval(row, enc)?, enc)? {
+                        // SQLite may compute the rest nevertheless.
+                        Some(true) if list[i + 1..].iter().any(Expr::may_fail) => return Err(Unsure),
                         Some(true) => return Ok(int(Some(true))),
                         None => res = None,
                         _ => {}

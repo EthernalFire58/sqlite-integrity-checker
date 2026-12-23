@@ -15,6 +15,7 @@ mod sql;
 mod value;
 
 pub use check::Stats;
+pub use report::printable;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -30,12 +31,19 @@ static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 pub fn start(threads: usize) -> Result<(), String> {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     // More threads than cores, as many of them wait for the disk.
-    let threads = if threads == 0 { cores.max((4 * cores).min(64)) } else { threads };
-    let threads = threads.min(MAX_THREADS);
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(STACK).build();
-    // If they have been started already, those stay.
-    let _ = POOL.set(pool.map_err(|e| format!("cannot start threads: {e}"))?);
-    Ok(())
+    let mut n = if threads == 0 { cores.max((4 * cores).min(64)) } else { threads }.min(MAX_THREADS);
+    loop {
+        match rayon::ThreadPoolBuilder::new().num_threads(n).stack_size(STACK).build() {
+            Ok(pool) => {
+                // If they have been started already, those stay.
+                let _ = POOL.set(pool);
+                return Ok(());
+            }
+            // Where memory or the number of threads is limited, fewer will do.
+            Err(_) if threads == 0 && n > 1 => n /= 2,
+            Err(e) => return Err(format!("cannot start {n} threads: {e}")),
+        }
+    }
 }
 
 pub struct Outcome {

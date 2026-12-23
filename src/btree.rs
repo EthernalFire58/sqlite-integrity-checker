@@ -23,6 +23,12 @@ pub struct Order {
     pub unique: Option<usize>,
     /// Number of values each entry must have.
     pub fields: Option<usize>,
+    /// Whether they may have more.
+    pub more: bool,
+    /// For tables: from where SQLite takes the parts of the previous key before it compares them, and
+    /// whether it turns them into floating-point numbers. If a column is in the key twice, that is its
+    /// first copy.
+    pub before: Vec<(usize, bool)>,
 }
 
 #[derive(Clone, Copy)]
@@ -132,6 +138,11 @@ enum Seq {
 impl Order {
     fn check(&self, a: &[Val], b: &[Val], enc: Encoding) -> Seq {
         for (i, ((coll, desc), (x, y))) in self.parts.iter().zip(a.iter().zip(b)).enumerate() {
+            let x = match self.before.get(i).map(|&(from, real)| (a.get(from).unwrap_or(x), real)) {
+                Some((Val::Int(n), true)) => &Val::Real(*n as f64),
+                Some((x, _)) => x,
+                None => x,
+            };
             match compare(x, y, coll, enc).map(|o| if *desc { o.reverse() } else { o }) {
                 None => return Seq::Good,
                 Some(Ordering::Greater) => return Seq::Disorder,
@@ -394,9 +405,11 @@ impl<V: Visit> Walk<'_, V> {
             return Ok((rowid, at.max(start + 4)));
         }
         let (p, left_out) = self.payload(no, data, &mut at, len)?;
-        decode_record(&p, &left_out, matches!(self.kind, Kind::Index(_)), rec)?;
+        // Tables have no fixed number of values.
+        let index = matches!(self.kind, Kind::Index(o) if o.fields.is_some());
+        decode_record(&p, &left_out, index, rec)?;
         if let Kind::Index(o) = &self.kind
-            && (rec.len() < o.parts.len() || o.fields.is_some_and(|n| n != rec.len()))
+            && (rec.len() < o.parts.len() || !o.more && o.fields.is_some_and(|n| n != rec.len()))
         {
             return Err(format!("wrong number of values ({}) in entry", rec.len()));
         }

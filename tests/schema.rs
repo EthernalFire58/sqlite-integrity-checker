@@ -2,6 +2,7 @@
 //! time. The files are made by exchanging definitions behind SQLite's back.
 mod common;
 use common::*;
+use rayon::prelude::*;
 use rusqlite::Connection;
 use rusqlite::config::DbConfig;
 
@@ -538,4 +539,218 @@ fn uncertain_defaults() {
     }
     // Sound, damaged, and rounded numbers in STRICT tables, which are not computed here.
     assert_eq!(seen, [164, 40, 36]);
+}
+
+/// The columns of the schema have types as well, but SQLite never writes anything else there. So the
+/// rows are made in another table, whose page then becomes the first page.
+#[test]
+fn types_in_the_schema() {
+    let base = "CREATE TABLE t(a UNIQUE, b); CREATE INDEX i ON t(b); CREATE VIEW v AS SELECT a FROM t; \
+                CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END; INSERT INTO t VALUES (1, 2), (3, 4);";
+    let values = [
+        "NULL",
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "-1",
+        "2.0",
+        "2.5",
+        "9e999",
+        "'2'",
+        "' 3 '",
+        "'4x'",
+        "'2.0'",
+        "''",
+        "x''",
+        "x'32'",
+        "x'74'",
+        "'t'",
+        "'table'",
+        "'T'",
+        "CAST(@ AS BLOB)",
+        "CAST(@ AS INT)",
+        "'x' || @ || char(0)",
+        "CAST(@ AS REAL)",
+        "@",
+    ];
+    let mut variants = vec![];
+    for row in 1..=5 {
+        for col in ["type", "name", "tbl_name", "rootpage", "sql"] {
+            for v in values {
+                for enc in ["UTF-8", "UTF-16le"] {
+                    let v = v.replace('@', col);
+                    let t = Temp::new("types");
+                    let c = Connection::open(&t.0).unwrap();
+                    c.execute_batch(&format!(
+                        "PRAGMA encoding = '{enc}'; PRAGMA page_size = 4096; {base} CREATE TABLE s(type, name, tbl_name, rootpage, sql);
+                         INSERT INTO s SELECT * FROM sqlite_schema WHERE name <> 's';
+                         UPDATE s SET {col} = {v} WHERE rowid = {row};"
+                    ))
+                    .unwrap();
+                    drop(c);
+                    let mut b = std::fs::read(&t.0).unwrap();
+                    let page = b.split_off(b.len() - 4096);
+                    assert_eq!(page[0], 13);
+                    let end = 8 + 2 * usize::from(page[4]);
+                    b[108 + 10..4096].copy_from_slice(
+                        &page[18..].iter().chain(&[0; 100]).take(4096 - 118).copied().collect::<Vec<_>>(),
+                    );
+                    b[100..100 + end].copy_from_slice(&page[..end]);
+                    b[100 + end..4096].copy_from_slice(&page[100 + end..]);
+                    b[31] -= 1;
+                    variants.push((format!("{enc}: {col} of row {row} is {v}"), b));
+                }
+            }
+        }
+    }
+    let sound = compare(&variants);
+    println!("{} variants, {sound} of them sound", variants.len());
+    assert!(sound > 100, "{sound}");
+}
+
+/// Tables without rowid whose key has another type than its values, or has a column twice.
+#[test]
+fn keys_of_tables() {
+    let swapped = |before: &str, rows: &str, after: &str| {
+        let sql = format!(
+            "CREATE TABLE t({before}) WITHOUT ROWID; INSERT INTO t VALUES {rows}; \
+             UPDATE sqlite_schema SET sql = 'CREATE TABLE t({after}) WITHOUT ROWID'"
+        );
+        (sql.clone(), file(&sql))
+    };
+    let mut variants = vec![];
+    let near: Vec<i64> =
+        [1i64 << 53, 1 << 54, i64::MAX - 1024, -(1 << 53), 5].iter().flat_map(|&n| n - 3..=n + 3).collect();
+    for pair in near.windows(2).chain(near.windows(3)) {
+        let rows: Vec<_> = pair.iter().map(|n| format!("({n}, 0)")).collect();
+        for order in ["", " DESC"] {
+            for kind in ["REAL", "NUMERIC", "TEXT", "", "DOUBLE"] {
+                let key = format!("b, PRIMARY KEY (a{order})");
+                variants.push(swapped(&format!("a INT, {key}"), &rows.join(", "), &format!("a {kind}, {key}")));
+            }
+        }
+    }
+    let texts = ["'a'", "'A'", "'b'", "1", "NULL"];
+    let row = |i: usize| format!("({}, {}, {})", texts[i % 5], texts[i / 5 % 5], i / 25);
+    for i in 0..50 {
+        for j in i + 1..50 {
+            let rows = format!("{}, {}", row(i), row(j));
+            if rows.contains("NULL") {
+                continue;
+            }
+            for key in ["a, a COLLATE nocase, d", "a COLLATE nocase, a, d"] {
+                variants.push(swapped("a, x, d, PRIMARY KEY (a, x, d)", &rows, &format!("a, d, PRIMARY KEY ({key})")));
+            }
+        }
+    }
+    let sound = compare(&variants);
+    println!("{} variants, {sound} of them sound", variants.len());
+    assert!(sound > 100 && sound + 100 < variants.len(), "{sound}");
+}
+
+/// Expressions at which SQLite stops with an error, for some rows, for all, or even for none. As it
+/// says nothing about the database then, this program must not call it sound.
+#[test]
+fn failing_expressions() {
+    let least = "-9223372036854775807 - 1";
+    let exprs = [
+        "a + 1",
+        "upper(a)",
+        "abs(5)",
+        "abs(a)",
+        "json_extract(a, '$.x')",
+        "a ->> '$.x'",
+        "a -> 'x'",
+        "date(a)",
+        "strftime('%Y', a, 'localtime')",
+        "timediff(a, a)",
+        "coalesce(1, date('now'))",
+        "printf('%s', a)",
+        "a LIKE 'x' ESCAPE 'yy'",
+        "unistr(a)",
+        "zeroblob(a)",
+        "CASE WHEN a = 1 THEN 1 ELSE abs(@) END",
+        "coalesce(a, 1, abs(@))",
+        "iif(a = 1, 1, abs(@))",
+        "a = 1 OR abs(@)",
+        "a IN (1, abs(@))",
+        "a IN (1, 2, abs(@))",
+        "a IN (1, 2, abs(a))",
+        "a || (1, 2)",
+        "coalesce(1, (1, 2))",
+        "a IN (1, (1, 2))",
+        "(a, 1) = (1, 1)",
+        "abs(@)",
+        "nullif(abs(@), 1)",
+        "max(1, abs(@))",
+        "1 BETWEEN 2 AND abs(@)",
+        "typeof(abs(@))",
+        "json('{bad')",
+    ];
+    let tables = [
+        "b AS (@)",
+        "b TEXT AS (@)",
+        "b INT AS (@) NOT NULL",
+        "b AS (@), c TEXT AS (b)",
+        "b AS (@), c AS (b), d REAL AS (c)",
+        "b, CHECK (@)",
+        "b, CHECK (1 OR @)",
+        "b, CHECK (@ OR 1)",
+        "b TEXT AS (@) STORED",
+        "b TEXT AS (@), CHECK (b OR 1)",
+    ];
+    let indexes = ["(@)", "(a) WHERE @", "(a, @)", "(a) WHERE a AND @"];
+    let rows = [
+        "",
+        "(1)",
+        "(NULL)",
+        "('{bad')",
+        "(-9223372036854775807 - 1)",
+        "('{\"x\": 1}'), (2)",
+        "('\\zz')",
+        "('abc'), (3), (NULL)",
+        "('now')",
+    ];
+    let mut variants = vec![];
+    for e in exprs.map(|e| e.replace('@', least)) {
+        for r in rows {
+            let insert = if r.is_empty() { String::new() } else { format!("INSERT INTO t VALUES {r};") };
+            let mut add = |setup: &str, name: &str, sql: String| {
+                let change = sql.replace('\'', "''");
+                let b =
+                    file(&format!("{setup}; {insert} UPDATE sqlite_schema SET sql = '{change}' WHERE name = '{name}'"));
+                variants.push((format!("{sql}; {insert}"), b));
+            };
+            for t in tables {
+                add("CREATE TABLE t(a)", "t", format!("CREATE TABLE t(a, {})", t.replace('@', &e)));
+            }
+            for i in indexes {
+                let sql = format!("CREATE INDEX i ON t{}", i.replace('@', &e));
+                add("CREATE TABLE t(a); CREATE INDEX i ON t(a)", "i", sql);
+            }
+        }
+    }
+    let results: Vec<(bool, bool, Option<String>)> = variants
+        .par_iter()
+        .map(|(what, b)| {
+            let t = Temp::new("failing");
+            std::fs::write(&t.0, b).unwrap();
+            let theirs = sqlite_verdict(&t.0);
+            let o = sqlite_parcheck::check_file(&t.0).unwrap();
+            let (sound, fine) = (o.error_count == 0 && !o.incomplete, theirs == Ok(vec![]));
+            let wrong = if fine { o.error_count > 0 } else { sound };
+            (
+                sound,
+                theirs.is_err(),
+                wrong.then(|| format!("{what}: SQLite: {theirs:?}, here: {:?} {:?}", o.errors, o.notes)),
+            )
+        })
+        .collect();
+    let wrong: Vec<_> = results.iter().filter_map(|r| r.2.as_ref()).collect();
+    assert!(wrong.is_empty(), "{} of {}: {:#?}", wrong.len(), variants.len(), &wrong[..wrong.len().min(20)]);
+    let (sound, stopped) = (results.iter().filter(|r| r.0).count(), results.iter().filter(|r| r.1).count());
+    println!("{} variants, {sound} of them sound, and SQLite stops at {stopped}", variants.len());
+    assert!(sound > 200 && stopped > 200, "{sound} {stopped}");
 }

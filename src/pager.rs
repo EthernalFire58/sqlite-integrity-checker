@@ -4,7 +4,7 @@ use crate::value::{Encoding, be16, be32};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::SystemTime;
 
 pub const PENDING_BYTE: u64 = 0x4000_0000;
@@ -29,8 +29,8 @@ pub struct Db {
     stamp: Stamp,
     /// How many pages the header promises, if the file has fewer.
     pub promised: Option<u32>,
-    /// The first page that is neither in the log nor completely in the file.
-    pub cut_at: Option<u32>,
+    /// The first page that was read, but is neither in the log nor completely in the file.
+    missing: AtomicU32,
     pub page_size: usize,
     /// Page size minus the reserved bytes at the end of each page.
     pub usable: usize,
@@ -61,11 +61,22 @@ fn read_at(f: &File, mut buf: &mut [u8], mut off: u64) -> std::io::Result<()> {
 
 /// Opens a file that belongs to the database, if it exists.
 fn open_sibling(p: &Path, suffix: &str) -> Result<Option<File>, String> {
-    match File::open(sibling(p, suffix)) {
+    // It may hold changes that belong to the database.
+    let cannot = |e: &dyn std::fmt::Display| Err(format!("cannot open the {suffix} file next to this one: {e}"));
+    let p = sibling(p, suffix);
+    match std::fs::metadata(&p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return cannot(&e),
+        // Opening a pipe would wait for someone to write to it.
+        Ok(m) if !m.is_file() => return cannot(&"not a regular file"),
+        Ok(_) => {}
+    }
+    if cfg!(unix) && p.is_symlink() {
+        return cannot(&"SQLite does not follow symbolic links here");
+    }
+    match File::open(&p) {
         Ok(f) => Ok(Some(f)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        // It may hold changes that belong to the database.
-        Err(e) => Err(format!("cannot open the {suffix} file next to this one: {e}")),
+        Err(e) => cannot(&e),
     }
 }
 
@@ -183,7 +194,7 @@ impl Db {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let meta = file.metadata().map_err(|e| e.to_string())?;
         if has_hot_journal(path)? {
-            return Err("an unfinished transaction left a rollback journal next to this file; \
+            return Err("there is a rollback journal next to this file, probably of an unfinished transaction; \
                         open the database with SQLite once so that it can recover"
                 .into());
         }
@@ -248,9 +259,6 @@ impl Db {
         if u64::from(pages) > there.saturating_add(1 << 20) {
             return Err(format!("the write-ahead log says there are {pages} pages, but there are only {there}"));
         }
-        let whole = u32::try_from(meta.len() / page_size as u64).unwrap_or(u32::MAX);
-        let in_wal = |p| wal.as_ref().is_some_and(|w| w.frames.contains_key(&p));
-        let cut_at = (whole..pages).map(|p| p + 1).find(|&p| !in_wal(p));
         let auto_vacuum = field(52) != 0;
         let slots = pages as usize + 1;
         Ok(Some(Db {
@@ -260,7 +268,7 @@ impl Db {
             path: path.to_path_buf(),
             stamp,
             promised: (in_header > pages).then_some(in_header),
-            cut_at,
+            missing: AtomicU32::new(u32::MAX),
             page_size,
             usable,
             pages,
@@ -278,6 +286,12 @@ impl Db {
     /// True if another process modified the database since `open`.
     pub fn changed(&self) -> bool {
         stamp(&self.path) != self.stamp
+    }
+
+    /// The first page that was needed, but is neither in the log nor completely in the file. SQLite does
+    /// not write unused pages to the log.
+    pub fn missing(&self) -> Option<u32> {
+        Some(self.missing.load(Relaxed)).filter(|&p| p != u32::MAX)
     }
 
     /// Whether indexes honour DESC, which the oldest format ignores.
@@ -307,10 +321,12 @@ impl Db {
         buf.resize(self.page_size * n as usize, 0);
         let in_wal = self.wal.as_ref().and_then(|(f, m)| m.get(&page).map(|&o| (f, o)));
         let (f, off) = in_wal.unwrap_or((&self.file, u64::from(page - 1) * self.page_size as u64));
-        // What is missing at the end is taken to be zeros; `cut_at` tells about it.
         let left = if in_wal.is_none() { self.len.saturating_sub(off) } else { u64::MAX };
         let here = usize::try_from(left).map_or(buf.len(), |n| n.min(buf.len()));
-        buf[here..].fill(0);
+        if here < buf.len() {
+            buf[here..].fill(0);
+            self.missing.fetch_min(page + (here / self.page_size) as u32, Relaxed);
+        }
         read_at(f, &mut buf[..here], off).map_err(|e| format!("cannot read page {page}: {e}"))
     }
 

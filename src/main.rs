@@ -1,4 +1,4 @@
-use sqlite_parcheck::{Outcome, check_file};
+use sqlite_parcheck::{Outcome, check_file, printable};
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,10 +11,10 @@ Files are only read, never modified.
 Usage: sqlite-parcheck [OPTIONS] FILE...
 
 Options:
-  -j, --threads N      number of threads (default: 4 per core, at most 64; up to 1000)
+  -j, --threads N      number of threads (default: 4 per core up to 64, or 1 per core; at most 1000)
   -m, --max-errors N   errors to print per file (default: 100, at most 10,000)
   -a, --accept-notes   exit with 0 even if the notes list something that was not checked
-  -q, --quiet          print only problems
+  -q, --quiet          print only problems; with -a, not the notes either
   -h, --help           show this help
   -V, --version        show the version
 
@@ -60,7 +60,8 @@ struct Args {
     files: Vec<PathBuf>,
 }
 
-fn parse() -> Result<Option<Args>, String> {
+/// The options, or what to print instead of a check.
+fn parse() -> Result<Result<Args, String>, String> {
     let mut a = Args { threads: 0, max_errors: 100, quiet: false, accept: false, files: vec![] };
     let mut it = std::env::args_os().skip(1);
     let mut only_files = false;
@@ -71,17 +72,17 @@ fn parse() -> Result<Option<Args>, String> {
         match s.to_str() {
             Some("--") if !only_files => only_files = true,
             Some("-h" | "--help") if !only_files => {
-                Out::default().line(format_args!("{}", HELP.trim_end()));
-                return Ok(None);
+                return Ok(Err(HELP.trim_end().to_string()));
             }
             Some("-V" | "--version") if !only_files => {
-                Out::default().line(format_args!("sqlite-parcheck {}", env!("CARGO_PKG_VERSION")));
-                return Ok(None);
+                return Ok(Err(format!("sqlite-parcheck {}", env!("CARGO_PKG_VERSION"))));
             }
             Some("-a" | "--accept-notes") if !only_files => a.accept = true,
             Some("-q" | "--quiet") if !only_files => a.quiet = true,
             Some("-j" | "--threads") if !only_files => a.threads = number(it.next())?,
             Some("-m" | "--max-errors") if !only_files => a.max_errors = number(it.next())?,
+            Some(o) if !only_files && o.starts_with("--threads=") => a.threads = number(Some(o[10..].into()))?,
+            Some(o) if !only_files && o.starts_with("--max-errors=") => a.max_errors = number(Some(o[13..].into()))?,
             Some(o) if !only_files && o.starts_with("-j") => a.threads = number(Some(o[2..].into()))?,
             Some(o) if !only_files && o.starts_with("-m") => a.max_errors = number(Some(o[2..].into()))?,
             Some(o) if !only_files && o.starts_with('-') && o.len() > 1 => return Err(format!("unknown option {o}")),
@@ -91,13 +92,17 @@ fn parse() -> Result<Option<Args>, String> {
     if a.files.is_empty() {
         return Err("no file given; see --help".into());
     }
-    Ok(Some(a))
+    Ok(Ok(a))
 }
 
 fn main() -> ExitCode {
     let args = match parse() {
-        Ok(Some(a)) => a,
-        Ok(None) => return ExitCode::SUCCESS,
+        Ok(Ok(a)) => a,
+        Ok(Err(text)) => {
+            let mut out = Out::default();
+            out.line(format_args!("{text}"));
+            return ExitCode::from(if out.failed { 2 } else { 0 });
+        }
         Err(e) => {
             problem(format_args!("sqlite-parcheck: {e}"));
             return ExitCode::from(2);
@@ -111,7 +116,7 @@ fn main() -> ExitCode {
     let mut out = Out::default();
     for f in &args.files {
         let start = Instant::now();
-        let name = f.display();
+        let name = printable(f.display().to_string());
         let Outcome { errors, error_count, notes, incomplete, stats, pages, changed } = match check_file(f) {
             Ok(o) => o,
             Err(e) => {
@@ -127,7 +132,8 @@ fn main() -> ExitCode {
         if error_count > shown as u64 {
             out.line(format_args!("{name}: ... and {} more errors", error_count - shown as u64));
         }
-        if !args.quiet || incomplete {
+        let accepted = args.accept && error_count == 0;
+        if !args.quiet || incomplete && !accepted {
             for n in &notes {
                 out.line(format_args!("{name}: note: {n}"));
             }
@@ -136,9 +142,9 @@ fn main() -> ExitCode {
             problem(format_args!("{name}: the database changed during the check, so the result is not reliable"));
             status = 2;
         } else if error_count > 0 {
-            out.line(format_args!("{name}: CORRUPT, {error_count} errors"));
+            out.line(format_args!("{name}: CORRUPT, {error_count} error{}", if error_count == 1 { "" } else { "s" }));
             status = status.max(1);
-        } else if incomplete {
+        } else if incomplete && !(args.quiet && accepted) {
             out.line(format_args!("{name}: INCOMPLETE, no errors found, but the notes list what could not be checked"));
             if !args.accept {
                 status = 2;

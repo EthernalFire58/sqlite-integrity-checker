@@ -3,7 +3,7 @@
 //! `None` means that SQLite would refuse the definition, or, rarely, that it uses something
 //! which is not supported here.
 
-use crate::expr::{Affinity, Ast, ColInfo, Expr, MAX_COLUMNS, Place, Scope, column_type};
+use crate::expr::{Affinity, Ast, ColInfo, ColumnType, Expr, MAX_COLUMNS, Place, Scope, column_type};
 use crate::sql::{Cur, Quote, Tok, is_join_word, tokenize};
 use crate::value::{Coll, Encoding, Val};
 
@@ -288,7 +288,7 @@ impl Builder {
         if strict && ty.dropped {
             return None;
         }
-        let (some, ty) = (ty.some, ty.name);
+        let ColumnType { name: ty, dropped, some } = ty;
         let affinity = match ty.to_ascii_uppercase().as_str() {
             // But '' is a type like any unknown one.
             "" if !some => Affinity::Blob,
@@ -304,7 +304,8 @@ impl Builder {
             generated: Generated::No,
             expr: None,
             certain: true,
-            strict_type: ty.to_ascii_uppercase(),
+            // For "INTEGER" x, SQLite shows INTEGER, but does not treat it as such.
+            strict_type: if dropped { String::new() } else { ty.to_ascii_uppercase() },
             stored: None,
         });
         let mut has_default = false;

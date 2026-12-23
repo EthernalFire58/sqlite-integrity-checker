@@ -10,10 +10,10 @@ use crate::hash::Hash;
 use crate::pager::{Db, PtrKind};
 use crate::query;
 use crate::report::Report;
-use crate::schema::{Constraint, Default as ColDefault, Generated, Index, Key, KeyPart, Table, virtual_table};
+use crate::schema::{Default as ColDefault, Generated, Index, Key, KeyPart, Table, virtual_table};
 use crate::value::{Coll, Encoding, Val, be32, schema_text, text_to_number};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -142,7 +142,14 @@ impl Plan {
         Plan {
             name: name.to_string(),
             root,
-            order: Order { unique: ix.unique.then_some(ix.key.len()), fields: Some(parts.len()), parts },
+            order: Order {
+                unique: ix.unique.then_some(ix.key.len()),
+                fields: Some(parts.len()),
+                // SQLite looks for more of them only where the last one is a rowid.
+                more: t.without_rowid,
+                parts,
+                before: vec![],
+            },
             computed: srcs.iter().any(|s| matches!(s, Src::Computed(_))),
             plain: srcs.iter().all(|s| matches!(s, Src::Col(_) | Src::Rowid)),
             partial: AtomicBool::new(srcs.iter().any(|s| matches!(s, Src::Opaque(_)))),
@@ -236,19 +243,38 @@ impl Plan {
 
 /// Which stored columns of a table have contents that matter for checking it.
 fn needed(t: &Table, plans: &[Plan]) -> Vec<bool> {
-    let computes = !t.checks.is_empty()
-        || t.cols.iter().any(|c| c.expr.is_some())
-        || plans.iter().any(|p| p.computed || p.filter.is_some());
+    let mut read = vec![];
+    t.checks.iter().chain(t.cols.iter().filter_map(|c| c.expr.as_ref())).for_each(|e| e.columns(&mut read));
+    plans.iter().flat_map(|p| p.exprs()).for_each(|e| e.columns(&mut read));
     // Of texts, some columns allow only those that are no numbers.
     let texts = |c: &usize| !t.strict && t.cols[*c].affinity.is_numeric();
     let keys = plans.iter().flat_map(|p| &p.src).filter_map(|s| if let Src::Col(c) = s { Some(*c) } else { None });
     // Errors name the primary key.
     let primary = t.primary().into_iter().flat_map(|c| &c.key).filter_map(KeyPart::col);
-    let mut out = vec![computes; t.cols.len()];
-    for c in keys.chain(primary).chain((0..t.cols.len()).filter(texts)) {
+    let mut out = vec![false; t.cols.len()];
+    for c in keys.chain(primary).chain(read).chain((0..t.cols.len()).filter(texts)) {
         if let Some(n) = t.cols[c].stored.and_then(|i| out.get_mut(i)) {
             *n = true;
         }
+    }
+    out
+}
+
+/// For each column, whether SQLite could stop with an error when it computes the value.
+fn may_fail(t: &Table) -> Vec<bool> {
+    let mut out: Vec<_> = t.cols.iter().map(|c| c.expr.as_ref().is_some_and(Expr::may_fail)).collect();
+    let columns = |e: &Expr| {
+        let mut used = vec![];
+        e.columns(&mut used);
+        used
+    };
+    let uses: Vec<Vec<usize>> = t.cols.iter().map(|c| c.expr.as_ref().map(columns).unwrap_or_default()).collect();
+    while out.contains(&true) {
+        let more: Vec<_> = (0..out.len()).filter(|&c| !out[c] && uses[c].iter().any(|&u| out[u])).collect();
+        if more.is_empty() {
+            break;
+        }
+        more.iter().for_each(|&c| out[c] = true);
     }
     out
 }
@@ -597,18 +623,24 @@ impl Visit for SchemaVisit<'_> {
             }),
         };
         let sql = text(4).filter(|s| !s.is_empty());
-        if matches!(rec.get(4), Some(Val::Real(_))) {
-            self.0.error(|| format!("sqlite_schema: malformed row {rowid}"));
+        // The rules for values that the columns of any table have, here type text, name text, tbl_name text,
+        // rootpage int, sql text.
+        let numbers = [0, 1, 2, 4].iter().any(|&i| matches!(rec.get(i), Some(Val::Int(_) | Val::Real(_))));
+        if numbers || matches!(rec.get(3), Some(Val::Text(t)) if text_to_number(&self.1.decode(t)).is_some()) {
+            self.0.error(|| format!("sqlite_schema: value of the wrong type in row {rowid}"));
         }
-        match (text(0), text(1), text(2)) {
-            (Some(mut kind), Some(name), Some(mut table)) => {
+        if matches!(rec.get(3), Some(Val::Text(t)) if self.1.decode(t).contains(&0)) {
+            self.0.unverified("sqlite_schema: text with NUL characters was not verified".into());
+        }
+        let (mut kind, name, mut table) = (text(0), text(1), text(2));
+        // Without a definition, only the name counts.
+        let automatic = name.as_ref().filter(|_| sql.is_none()).and_then(|n| n.strip_prefix("sqlite_autoindex_"));
+        if let Some((t, _)) = automatic.and_then(|n| n.rsplit_once('_')) {
+            (kind, table) = (Some("index".into()), Some(t.into()));
+        }
+        match (kind, name, table) {
+            (Some(mut kind), Some(name), Some(table)) => {
                 kind.make_ascii_lowercase();
-                // Without a definition, only the name counts.
-                if sql.is_none()
-                    && let Some((t, _)) = name.strip_prefix("sqlite_autoindex_").and_then(|n| n.rsplit_once('_'))
-                {
-                    (kind, table) = ("index".into(), t.into());
-                }
                 acc.push(Object { rowid, kind, name, table, root, sql })
             }
             _ => self.0.error(|| format!("sqlite_schema: malformed row {rowid}")),
@@ -649,15 +681,12 @@ impl Checker<'_> {
     fn run(&self) -> Stats {
         if let Some(n) = self.db.promised {
             self.report.error(|| format!("the file is too short: {} pages instead of {n}", self.db.pages));
-        } else if let Some(p) = self.db.cut_at {
-            // SQLite does the same, or reports an I/O error, depending on how it reads the page.
-            self.report
-                .unverified(format!("the file ends before the end of page {p}; what is missing was taken to be zeros"));
         }
         let schema = SchemaVisit(self.report, self.db.encoding);
         let objects = self.walk("sqlite_schema", 1, Kind::Rowid, &schema).acc;
         let lower = |s: &str| s.to_ascii_lowercase();
-        let mut groups: HashMap<String, (Option<&Object>, Vec<&Object>)> = HashMap::new();
+        // In a certain order, so that the same table gets a page that several of them claim.
+        let mut groups: BTreeMap<String, (Option<&Object>, Vec<&Object>)> = BTreeMap::new();
         let mut max_root = 1;
         // The kind and position of whatever can be read from or have triggers.
         let mut sources: HashMap<String, (&str, i64)> = HashMap::new();
@@ -750,6 +779,11 @@ impl Checker<'_> {
             },
         );
         self.pages(max_root);
+        if let (None, Some(p)) = (self.db.promised, self.db.missing()) {
+            // SQLite does the same, or reports an I/O error, depending on how it reads the page.
+            self.report
+                .unverified(format!("the file ends before the end of page {p}; what is missing was taken to be zeros"));
+        }
         stats.into_inner().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -832,6 +866,11 @@ impl Checker<'_> {
                 self.report.unknown_collation(&table.name, c);
             }
         }
+        let exprs = table.cols.iter().filter_map(|c| c.expr.as_ref()).chain(plans.iter().flat_map(Plan::exprs));
+        if table.checks.iter().chain(exprs).any(|e| e.always_fails(enc)) {
+            self.report
+                .unverified(format!("{}: SQLite could stop with an error at one of the expressions", table.name));
+        }
         for p in &plans {
             let opaque = p.src.iter().filter_map(|s| if let Src::Opaque(e) = s { e.as_ref() } else { None });
             for e in p.exprs().chain(opaque) {
@@ -868,10 +907,13 @@ impl Checker<'_> {
         let early: Vec<_> = plans.par_iter_mut().map(early).collect();
 
         let typed = (0..table.cols.len()).filter_map(|c| Typed::new(&table, c)).collect();
+        let failing = may_fail(&table);
         let virtuals = (0..table.cols.len())
             .filter(|&c| {
                 let col = &table.cols[c];
-                col.generated == Generated::Virtual && (col.not_null || table.strict && col.strict_type != "ANY")
+                // If it has a type, SQLite computes the value to look at it.
+                let typed = table.strict && col.strict_type != "ANY" || col.affinity != Affinity::Blob && failing[c];
+                col.generated == Generated::Virtual && (col.not_null || typed)
             })
             .collect();
         let visit = TableVisit {
@@ -886,7 +928,7 @@ impl Checker<'_> {
             unsure_default: AtomicBool::new(false),
             unsure_virtual: AtomicBool::new(false),
         };
-        let pk_order = table.primary().filter(|_| table.without_rowid).map(table_order);
+        let pk_order = table_order(&table);
         let table_kind = pk_order.as_ref().map_or(Kind::Rowid, Kind::Index);
         let (t, ix) = rayon::join(
             || self.walk(&table.name, root, table_kind, &visit),
@@ -972,7 +1014,7 @@ impl Checker<'_> {
                 found: Mutex::default(),
             };
             let (vt, vi) = (new(Some(table)), new(None));
-            let order = table.primary().filter(|_| table.without_rowid).map(table_order);
+            let order = table_order(table);
             let kind = order.as_ref().map_or(Kind::Rowid, Kind::Index);
             let quiet = Report::default();
             rayon::join(
@@ -1110,8 +1152,19 @@ impl Checker<'_> {
     }
 }
 
-fn table_order(pk: &Constraint) -> Order {
-    Order { parts: pk.key.iter().map(|k| (k.coll.clone(), k.desc)).collect(), unique: None, fields: None }
+fn table_order(t: &Table) -> Option<Order> {
+    let pk = t.primary().filter(|_| t.without_rowid)?;
+    let before = pk.key.iter().filter_map(|k| {
+        let c = &t.cols[k.col()?];
+        Some((c.stored?, c.affinity == Affinity::Real))
+    });
+    Some(Order {
+        parts: pk.key.iter().map(|k| (k.coll.clone(), k.desc)).collect(),
+        unique: None,
+        fields: None,
+        more: true,
+        before: before.collect(),
+    })
 }
 
 /// sqlite_autoindex_TABLE_N belongs to the Nth constraint.

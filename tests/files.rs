@@ -393,3 +393,56 @@ fn journals() {
     // What is left after a commit with journal_mode = PERSIST.
     assert!(!refused(&[0; 600]));
 }
+
+/// SQLite does not always write pages that nothing uses.
+#[test]
+fn unused_pages() {
+    let page = 512;
+    let (old, _) = versions(page);
+    let t = Temp::new("unused");
+    let c = Connection::open(&t.0).unwrap();
+    c.execute_batch(
+        "PRAGMA page_size = 512; CREATE TABLE t(a); INSERT INTO t VALUES (1), (2), (3); CREATE TABLE u(a);
+         INSERT INTO u VALUES (zeroblob(9000)); DROP TABLE u;",
+    )
+    .unwrap();
+    drop(c);
+    let new = std::fs::read(&t.0).unwrap();
+    let (frame, full) = (24 + page, log_of(&new, page, false));
+    let mut seen = [0; 2];
+    for i in old.len() / page..new.len() / page - 1 {
+        let mut log = [&full[..32 + i * frame], &full[32 + (i + 1) * frame..]].concat();
+        seal(&mut log, page, false);
+        let (ours, theirs) = (ours(&old, &log), theirs(&old, &log));
+        assert_eq!((ours.is_ok(), ours.is_ok()), (theirs == Ok(3), ours == Ok(3)), "without page {}", i + 1);
+        seen[usize::from(ours == Ok(3))] += 1;
+    }
+    // One of them lists the others.
+    assert!(seen[0] <= 1 && seen[1] > 10, "{seen:?}");
+}
+
+/// SQLite does not open a log that is a link, and nothing useful can come from a pipe.
+#[cfg(unix)]
+#[test]
+fn odd_logs() {
+    let (old, new) = versions(512);
+    for suffix in ["-wal", "-journal"] {
+        let t = Temp::new("odd");
+        std::fs::write(&t.0, &old).unwrap();
+        let (log, real) = (path(&t, suffix), path(&t, "-real"));
+        std::os::unix::fs::symlink(&real, &log).unwrap();
+        // It leads nowhere.
+        assert_eq!(check_file(&t.0).unwrap().error_count, 0);
+        std::fs::write(&real, log_of(&new, 512, false)).unwrap();
+        assert!(check_file(&t.0).is_err_and(|e| e.contains("symbolic link")));
+        assert!(sqlite_verdict(&t.0).is_err());
+        std::fs::remove_file(&log).unwrap();
+        std::fs::remove_file(&real).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&log).status().unwrap().success());
+        assert!(check_file(&t.0).is_err_and(|e| e.contains("not a regular file")));
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        assert!(check_file(&t.0).is_err_and(|e| e.contains("not a regular file")));
+        std::fs::remove_dir(&log).unwrap();
+    }
+}
