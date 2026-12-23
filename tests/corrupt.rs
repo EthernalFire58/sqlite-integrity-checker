@@ -38,6 +38,10 @@ fn logical_damage() {
     logical("extra", &t, &hide("ia", "DELETE FROM t WHERE id=77"), "entry ('v77', 77) in index ia matches no row");
     logical("changed", &t, &hide("ia", "UPDATE t SET a='V77' WHERE id=77"), "row 77 missing from index ia");
     logical("partial", &t, &hide("ip", "UPDATE t SET b=5 WHERE id=77"), "wrong # of entries in index ip");
+    // What is stored beside an expression that is not computed here is still compared.
+    let t2 = t.replace("ON t(a)", "ON t(hex(a), b)");
+    logical("beside", &t2, &hide("ia", "UPDATE t SET b=5 WHERE id=77"), "row 77 missing from index ia");
+    logical("beside, extra", &t2, &hide("ia", "DELETE FROM t WHERE id=77"), "matches no row");
     let redefine = |from: &str, to: &str| {
         format!("UPDATE sqlite_schema SET sql=replace(sql, '{from}', '{to}'); PRAGMA schema_version=1000;")
     };

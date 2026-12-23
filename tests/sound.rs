@@ -24,6 +24,39 @@ fn every_schema() {
     }
 }
 
+/// Expressions that are not computed here must not cause false alarms, and must be mentioned.
+#[test]
+fn unknown_values() {
+    let indexes = [
+        ("ON t(hex(a))", true),
+        ("ON t(hex(a), b)", true),
+        ("ON t(b, json_array(a, b), c)", true),
+        ("ON t(lower(a), hex(b), c)", true),
+        ("ON t(b) WHERE hex(a) > '5'", true),
+        ("ON t(lower(a), b) WHERE hex(a) > '5'", true),
+        ("ON t(g)", true),
+        ("ON t(h, b)", false),
+        ("ON t(b, c)", false),
+        ("ON t(lower(a), b)", false),
+    ];
+    for (rowid, pk) in [("", "id INTEGER PRIMARY KEY"), ("WITHOUT ROWID", "id TEXT PRIMARY KEY")] {
+        for (on, noted) in indexes {
+            let t = Temp::new("unknown");
+            Connection::open(&t.0)
+                .unwrap()
+                .execute_batch(&format!(
+                    "CREATE TABLE t({pk}, a TEXT, b INT, c REAL, g AS (hex(b)), h AS (quote(a)) STORED) {rowid};
+                     CREATE INDEX i {on};
+                     WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<500)
+                       INSERT INTO t(id, a, b, c) SELECT i, char(60 + i % 60) || i, i * 7 % 100, i / 4.0 FROM n;"
+                ))
+                .unwrap();
+            let notes = assert_sound(on, &t);
+            assert_eq!(notes.iter().any(|n| n.starts_with("i: ")), noted, "{on} {rowid}: {notes:?}");
+        }
+    }
+}
+
 #[test]
 fn after_vacuum_and_empty() {
     let t = build("vacuum", schemas()[0].1, 5, 800);

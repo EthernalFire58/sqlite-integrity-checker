@@ -28,7 +28,8 @@ jobs:
           FUZZ_SEED: ${{ github.run_number }}
           FUZZ_ROUNDS: 5000
           SCHEMA_ROUNDS: 1000
-        run: cargo test --release --test corrupt --test random_schema -- --nocapture
+          EXPR_ROUNDS: 300000
+        run: cargo test --release --lib --test corrupt --test random_schema -- --nocapture
       - name: Program
         shell: bash
         run: |
@@ -36,6 +37,18 @@ jobs:
           target/release/sqlite-parcheck --version
           python3 -c "import sqlite3; c = sqlite3.connect('demo.db'); c.execute('CREATE TABLE t(a, b UNIQUE)'); c.executemany('INSERT INTO t VALUES(?, ?)', ((i, str(i)) for i in range(200000))); c.commit()"
           target/release/sqlite-parcheck demo.db
+
+  # The databases of SQLite's own test suite, and the same with random damage.
+  sqlite-suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y tcl-dev
+      - run: tests/sqlite_suite/run.sh
+        env:
+          FUZZ_SEED: ${{ github.run_number }}
+          DAMAGE_ROUNDS: 20
 
   lint:
     runs-on: ubuntu-latest

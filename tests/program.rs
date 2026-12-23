@@ -1,0 +1,89 @@
+//! The command line: exit status and output.
+mod common;
+use common::*;
+use rusqlite::Connection;
+use std::process::Command;
+
+/// Runs the program; returns the status, standard output and standard error.
+fn run(args: &[&str]) -> (i32, String, String) {
+    let o = Command::new(env!("CARGO_BIN_EXE_sqlite-parcheck")).args(args).output().unwrap();
+    let text = |b| String::from_utf8(b).unwrap();
+    (o.status.code().unwrap(), text(o.stdout), text(o.stderr))
+}
+
+fn database(name: &str, sql: &str) -> Temp {
+    let t = Temp::new(name);
+    Connection::open(&t.0).unwrap().execute_batch(sql).unwrap();
+    t
+}
+
+const TABLE: &str = "CREATE TABLE t(a, b); CREATE INDEX i ON t(b);
+    WITH RECURSIVE n(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM n WHERE x < 500) INSERT INTO t SELECT x, x FROM n;";
+
+fn missing_rows(name: &str) -> Temp {
+    database(
+        name,
+        &format!(
+            "{TABLE} PRAGMA writable_schema = ON; CREATE TEMP TABLE k AS SELECT * FROM sqlite_schema WHERE name = 'i';
+             DELETE FROM sqlite_schema WHERE name = 'i'; PRAGMA schema_version = 100;
+             DELETE FROM t WHERE a <= 5;
+             INSERT INTO sqlite_schema SELECT * FROM k; PRAGMA schema_version = 200;"
+        ),
+    )
+}
+
+#[test]
+fn verdicts() {
+    let good = database("good", TABLE);
+    let bad = missing_rows("bad");
+    let part = database("part", "CREATE VIRTUAL TABLE f USING fts5(x); INSERT INTO f VALUES ('word');");
+    let [g, b, p] = [&good, &bad, &part].map(|t| t.0.to_str().unwrap());
+
+    let (code, out, err) = run(&[g]);
+    assert!(code == 0 && err.is_empty(), "{out}{err}");
+    assert!(out.starts_with(&format!("{g}: ok (1 tables, 1 indexes, 500 rows, ")), "{out}");
+    assert_eq!(run(&["-q", g]), (0, String::new(), String::new()));
+    assert_eq!(run(&["--quiet", "--threads", "1", "--", g]).0, 0);
+
+    let (code, out, _) = run(&[b]);
+    assert_eq!(code, 1);
+    assert!(out.contains(&format!("{b}: wrong # of entries in index i: 500 instead of 495\n")), "{out}");
+    assert!(out.contains(": entry (3, 3) in index i matches no row\n"), "{out}");
+    assert!(out.ends_with(&format!("{b}: CORRUPT, 6 errors\n")), "{out}");
+    let (code, out, _) = run(&["-m2", "-q", b]);
+    assert!(code == 1 && out.lines().count() == 4 && out.contains(": ... and 4 more errors\n"), "{out}");
+    let (_, out, _) = run(&["--max-errors", "6", b]);
+    assert!(out.lines().count() == 7 && !out.contains("more errors"), "{out}");
+
+    let (code, out, _) = run(&["-q", p]);
+    assert!(code == 2 && out.contains("note: f: this virtual table was not checked"), "{out}");
+    assert!(out.contains(": INCOMPLETE, "), "{out}");
+    assert_eq!(run(&["-a", p]).0, 0);
+    assert_eq!(run(&["--accept-notes", b]).0, 1);
+
+    // The worst of several files counts, in any order.
+    assert_eq!([run(&[g, b, g]).0, run(&[b, p]).0, run(&[p, b]).0], [1, 2, 2]);
+    let (code, out, err) = run(&["/no/such/file.db", g]);
+    assert!(code == 2 && err.starts_with("/no/such/file.db: cannot check: ") && out.contains(": ok"), "{out}{err}");
+}
+
+#[test]
+fn options() {
+    let (code, out, _) = run(&["--help"]);
+    assert!(code == 0 && out.contains("Usage: sqlite-parcheck") && out.contains("--accept-notes"));
+    assert_eq!(run(&["-h"]).1, out);
+    assert_eq!(run(&["-V"]), (0, format!("sqlite-parcheck {}\n", env!("CARGO_PKG_VERSION")), String::new()));
+    assert_eq!(run(&["--version"]).0, 0);
+    for (args, why) in [
+        (&[][..], "no file given"),
+        (&["-x", "f"], "unknown option -x"),
+        (&["-j"], "-j needs a number"),
+        (&["-jx", "f"], "needs a number"),
+        (&["-m", "many", "f"], "-m needs a number"),
+        (&["--", "-q"], "-q: cannot check"),
+        (&["-"], "-: cannot check"),
+    ] {
+        let (code, _, err) = run(args);
+        assert!(code == 2 && err.contains(why), "{args:?}: {err}");
+    }
+}

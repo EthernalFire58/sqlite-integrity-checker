@@ -238,50 +238,62 @@ fn long_varint(b: &[u8], at: &mut usize) -> Option<u64> {
 /// Splits a record into its values. The outer lifetime is that of the page buffer.
 #[allow(clippy::ptr_arg)] // Borrowed payloads must keep their own lifetime.
 pub fn decode_record<'a>(p: &Cow<'a, [u8]>, out: &mut Vec<Val<'a>>) -> Result<(), &'static str> {
+    match p {
+        Cow::Borrowed(b) => decode(b, out, Cow::Borrowed),
+        Cow::Owned(b) => decode(b, out, |b| Cow::Owned(b.to_vec())),
+    }
+}
+
+fn decode<'p, 'a>(
+    p: &'p [u8],
+    out: &mut Vec<Val<'a>>,
+    bytes: impl Fn(&'p [u8]) -> Cow<'a, [u8]>,
+) -> Result<(), &'static str> {
     const HDR: &str = "malformed record header";
+    const SHORT: &str = "record extends past its payload";
     out.clear();
     let mut at = 0;
     let hdr = usize::try_from(varint(p, &mut at).ok_or(HDR)?).map_err(|_| HDR)?;
-    if hdr < at || hdr > p.len() {
-        return Err(HDR);
-    }
-    let head = &p[..hdr];
-    let mut body = hdr;
+    let (head, mut body) = p.split_at_checked(hdr).filter(|_| hdr >= at).ok_or(HDR)?;
     while at < hdr {
         let t = varint(head, &mut at).ok_or(HDR)?;
+        if t >= 12 {
+            let len = usize::try_from((t - 12) / 2).map_err(|_| HDR)?;
+            let (b, rest) = body.split_at_checked(len).ok_or(SHORT)?;
+            body = rest;
+            out.push(if t & 1 == 1 { Val::Text(bytes(b)) } else { Val::Blob(bytes(b)) });
+            continue;
+        }
         let len = match t {
             0 | 8 | 9 => 0,
             1..=4 => t as usize,
             5 => 6,
             6 | 7 => 8,
-            10 | 11 => return Err("reserved serial type in record"),
-            _ => usize::try_from((t - 12) / 2).map_err(|_| HDR)?,
+            _ => return Err("reserved serial type in record"),
         };
-        let end = body.checked_add(len).filter(|&e| e <= p.len()).ok_or("record extends past its payload")?;
-        let int = || be(p, body, len).unwrap_or(0);
+        let (b, rest) = body.split_at_checked(len).ok_or(SHORT)?;
+        body = rest;
         out.push(match t {
             0 => Val::Null,
-            1..=6 => {
-                let shift = 64 - 8 * len as u32;
-                Val::Int(((int() << shift) as i64) >> shift)
-            }
-            7 => {
-                let r = f64::from_bits(int());
-                if r.is_nan() { Val::Null } else { Val::Real(r) }
-            }
             8 => Val::Int(0),
             9 => Val::Int(1),
             _ => {
-                let bytes = match p {
-                    Cow::Borrowed(b) => Cow::Borrowed(&b[body..end]),
-                    Cow::Owned(v) => Cow::Owned(v[body..end].to_vec()),
-                };
-                if t & 1 == 1 { Val::Text(bytes) } else { Val::Blob(bytes) }
+                if let Some(b) = b.first_chunk() {
+                    let r = f64::from_be_bytes(*b);
+                    // SQLite takes NaN for NULL.
+                    out.push(match r {
+                        _ if t == 6 => Val::Int(i64::from_be_bytes(*b)),
+                        r if r.is_nan() => Val::Null,
+                        r => Val::Real(r),
+                    });
+                    continue;
+                }
+                let first = b.first().map_or(0, |&b| i64::from(b.cast_signed()));
+                Val::Int(b.iter().skip(1).fold(first, |n, &b| n << 8 | i64::from(b)))
             }
         });
-        body = end;
     }
-    if body != p.len() {
+    if !body.is_empty() {
         return Err("record size does not match its payload");
     }
     Ok(())

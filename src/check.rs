@@ -53,6 +53,14 @@ struct Hashes {
     stored: u64,
 }
 
+impl Hashes {
+    /// If nothing is computed, both are the same.
+    fn plain(h: Hash) -> Hashes {
+        let full = h.finish();
+        Hashes { full, stored: full }
+    }
+}
+
 /// Sums of the two hashes.
 #[derive(Clone, Copy, Default)]
 struct Sums {
@@ -86,6 +94,8 @@ struct Plan {
     src: Vec<Src>,
     /// Whether any source is computed.
     computed: bool,
+    /// Whether every source is a stored column or the rowid.
+    plain: bool,
     filter: Option<Expr>,
     /// Set when a computed value was uncertain, so that only stored columns can be compared.
     partial: AtomicBool,
@@ -133,6 +143,7 @@ impl Plan {
             root,
             order: Order { unique: ix.unique.then_some(ix.key.len()), fields: Some(parts.len()), parts },
             computed: srcs.iter().any(|s| matches!(s, Src::Computed(_))),
+            plain: srcs.iter().all(|s| matches!(s, Src::Col(_) | Src::Rowid)),
             partial: AtomicBool::new(srcs.iter().any(|s| matches!(s, Src::Opaque))),
             src: srcs,
             filter: ix.filter,
@@ -163,6 +174,11 @@ impl Plan {
     }
 
     fn hash_entry(&self, rec: &[Val]) -> Hashes {
+        if self.plain {
+            let mut h = Hash::new();
+            rec.iter().take(self.src.len()).for_each(|v| v.hash_into(&mut h));
+            return Hashes::plain(h);
+        }
         self.hashes(|i, _| rec.get(i).map(Val::borrow))
     }
 
@@ -174,6 +190,19 @@ impl Plan {
         };
         if matches!(wanted, Ok(None | Some(false))) {
             return None;
+        }
+        if self.plain && wanted.is_ok() {
+            let mut h = Hash::new();
+            for s in &self.src {
+                match s {
+                    Src::Col(c) => match row.get(*c) {
+                        Some(v) => v.hash_into(&mut h),
+                        None => self.lost.store(true, Relaxed),
+                    },
+                    _ => row.rowid.hash_into(&mut h),
+                }
+            }
+            return Some(Hashes::plain(h));
         }
         let flag = |f: &AtomicBool| {
             f.store(true, Relaxed);
@@ -256,12 +285,41 @@ impl expr::Row for Row<'_> {
     }
 }
 
+/// A column with restrictions on its values.
+struct Typed {
+    col: usize,
+    stored: usize,
+    /// Kinds of values that need no closer look, by [`kind`].
+    fine: [bool; 5],
+}
+
+impl Typed {
+    fn new(t: &Table, col: usize) -> Option<Typed> {
+        let c = &t.cols[col];
+        let stored = c.stored.filter(|_| t.rowid_alias != Some(col))?;
+        let (number, text) = (c.affinity != Affinity::Text && !t.strict, !c.affinity.is_numeric() && !t.strict);
+        let fine = [!c.not_null, number, number, text, !t.strict];
+        (fine != [true; 5]).then_some(Typed { col, stored, fine })
+    }
+}
+
+#[inline]
+fn kind(v: &Val) -> usize {
+    match v {
+        Val::Null => 0,
+        Val::Int(_) => 1,
+        Val::Real(_) => 2,
+        Val::Text(_) => 3,
+        Val::Blob(_) => 4,
+    }
+}
+
 struct TableVisit<'a> {
     table: &'a Table,
     plans: &'a [Plan],
     report: &'a Report,
     enc: Encoding,
-    typed: Vec<usize>,
+    typed: Vec<Typed>,
     /// Virtual columns with restrictions on their values.
     virtuals: Vec<usize>,
     unsure_check: AtomicBool,
@@ -319,8 +377,10 @@ impl Visit for TableVisit<'_> {
                     .error(|| format!("{e} in {}.{} ({})", self.table.name, self.table.cols[c].name, row.label()));
             }
         };
-        for &c in &self.typed {
-            fail(c, row.get(c).and_then(|v| self.value_error(c, v)));
+        for t in &self.typed {
+            if !rec.get(t.stored).is_some_and(|v| t.fine[kind(v)]) {
+                fail(t.col, row.get(t.col).and_then(|v| self.value_error(t.col, v)));
+            }
         }
         for &c in &self.virtuals {
             match row.value(c) {
@@ -725,13 +785,7 @@ impl Checker<'_> {
         let early = |p: &&mut Plan| p.filter.as_ref().is_some_and(|f| !f.is_certain(&col_ok));
         plans.iter_mut().filter(early).par_bridge().for_each(|p| p.entries = Some(self.entries(p)));
 
-        let typed = (0..table.cols.len())
-            .filter(|&c| {
-                let col = &table.cols[c];
-                let has_type = if table.strict { col.strict_type != "ANY" } else { col.affinity != Affinity::Blob };
-                col.stored.is_some() && table.rowid_alias != Some(c) && (col.not_null || has_type)
-            })
-            .collect();
+        let typed = (0..table.cols.len()).filter_map(|c| Typed::new(&table, c)).collect();
         let virtuals = (0..table.cols.len())
             .filter(|&c| {
                 let col = &table.cols[c];
