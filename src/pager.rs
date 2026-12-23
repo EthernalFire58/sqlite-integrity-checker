@@ -117,8 +117,53 @@ struct Wal {
     pages: u32,
 }
 
-/// Reads the WAL up to the last commit whose checksums are intact, as SQLite's recovery does.
-fn read_wal(path: &Path) -> Result<Option<Wal>, String> {
+/// What the index of the log says while others use it.
+struct Index {
+    /// Those that belong to finished transactions.
+    frames: u32,
+    salt: [u8; 8],
+}
+
+/// `None` if the index is not ready, or is being written just now.
+fn read_index(f: &File) -> Option<Index> {
+    let mut b = [0; 96];
+    read_at(f, &mut b, 0).ok()?;
+    let (one, two) = b.split_at(48);
+    let word = |i: usize| one.get(i..i + 4)?.try_into().ok().map(u32::from_ne_bytes);
+    let sum = checksum(&one[..40], (0, 0), cfg!(target_endian = "big"));
+    let good = one == two && one[12] != 0 && (word(40)?, word(44)?) == sum;
+    good.then_some(Index { frames: word(16)?, salt: one[32..40].try_into().ok()? })
+}
+
+fn checksum(b: &[u8], mut s: (u32, u32), big: bool) -> (u32, u32) {
+    for c in b.as_chunks::<8>().0 {
+        let (x, y) = ([c[0], c[1], c[2], c[3]], [c[4], c[5], c[6], c[7]]);
+        let (x, y) = if big {
+            (u32::from_be_bytes(x), u32::from_be_bytes(y))
+        } else {
+            (u32::from_le_bytes(x), u32::from_le_bytes(y))
+        };
+        s.0 = s.0.wrapping_add(x).wrapping_add(s.1);
+        s.1 = s.1.wrapping_add(y).wrapping_add(s.0);
+    }
+    s
+}
+
+/// The log as those see it who use it. Whoever starts it anew says so in the index first, and only then writes to the
+/// log. Until then, what is there looks valid, but can be overwritten at any time.
+fn read_wal_in_use(path: &Path, index: &Index) -> Result<Option<Wal>, String> {
+    if index.frames == 0 {
+        return Ok(None);
+    }
+    match read_wal(path, index.frames)? {
+        Some((w, n)) if n == index.frames && w.log.start[16..24] == index.salt => Ok(Some(w)),
+        _ => Err("the write-ahead log is damaged: it does not have what its index says".into()),
+    }
+}
+
+/// Reads the WAL up to the last commit whose checksums are intact, as SQLite's recovery does, but not more than `most`
+/// frames. Also returns how many there are up to that commit.
+fn read_wal(path: &Path, most: u32) -> Result<Option<(Wal, u32)>, String> {
     let Some(file) = open_sibling(path, "-wal")? else { return Ok(None) };
     let err = |e: std::io::Error| format!("cannot read the write-ahead log: {e}");
     let len = file.metadata().map_err(err)?.len();
@@ -134,19 +179,7 @@ fn read_wal(path: &Path) -> Result<Option<Wal>, String> {
         return Ok(None);
     }
     let big = magic & 1 == 1;
-    let sum = |b: &[u8], mut s: (u32, u32)| {
-        for c in b.as_chunks::<8>().0 {
-            let (x, y) = ([c[0], c[1], c[2], c[3]], [c[4], c[5], c[6], c[7]]);
-            let (x, y) = if big {
-                (u32::from_be_bytes(x), u32::from_be_bytes(y))
-            } else {
-                (u32::from_le_bytes(x), u32::from_le_bytes(y))
-            };
-            s.0 = s.0.wrapping_add(x).wrapping_add(s.1);
-            s.1 = s.1.wrapping_add(y).wrapping_add(s.0);
-        }
-        s
-    };
+    let sum = |b: &[u8], s| checksum(b, s, big);
     let mut ck = sum(&hdr[..24], (0, 0));
     if ck != (word(&hdr, 24), word(&hdr, 28)) {
         return Ok(None);
@@ -157,7 +190,11 @@ fn read_wal(path: &Path) -> Result<Option<Wal>, String> {
     let (mut frames, mut pending, mut pages) = (HashMap::new(), Vec::new(), 0);
     let mut buf = vec![0u8; 24 + page_size];
     let mut off = 32u64;
-    while off + buf.len() as u64 <= len {
+    let mut last = 0;
+    for n in 1..=most {
+        if off + buf.len() as u64 > len {
+            break;
+        }
         read_at(&file, &mut buf, off).map_err(err)?;
         let pgno = word(&buf, 0);
         if pgno == 0 || buf[8..16] != hdr[16..24] {
@@ -172,6 +209,7 @@ fn read_wal(path: &Path) -> Result<Option<Wal>, String> {
         if commit != 0 {
             frames.extend(pending.drain(..));
             pages = commit;
+            last = n;
         }
         off += buf.len() as u64;
     }
@@ -179,7 +217,7 @@ fn read_wal(path: &Path) -> Result<Option<Wal>, String> {
         return Ok(None);
     }
     frames.retain(|&p, _| p <= pages);
-    Ok(Some(Wal { log: Log { file, start: hdr, frames }, page_size, pages }))
+    Ok(Some((Wal { log: Log { file, start: hdr, frames }, page_size, pages }, last)))
 }
 
 /// A journal with a valid header means a crashed transaction that SQLite would roll back.
@@ -212,14 +250,14 @@ impl Db {
             return Err("not a regular file".into());
         }
         let file = File::open(path).map_err(|e| e.to_string())?;
+        // The locks last until the file of the index is closed.
         let mut index = None;
         if locked {
             lock::shared(&file)?;
-            index = open_sibling(path, "-shm")?;
-            if let Some(f) = &index
-                && !lock::log(f)?
+            if let Some(f) = open_sibling(path, "-shm")?
+                && let Some(i) = lock::log(&f, read_index)?
             {
-                index = None;
+                index = Some((f, i));
             }
             stamps = self::stamps(path);
         }
@@ -243,7 +281,10 @@ impl Db {
                         open the database with SQLite once so that it can recover"
                 .into());
         }
-        let wal = read_wal(path)?;
+        let wal = match &index {
+            Some((_, i)) => read_wal_in_use(path, i)?,
+            None => read_wal(path, u32::MAX)?.map(|(w, _)| w),
+        };
         // Like SQLite, treat a single byte as nothing: some systems need it for locking.
         if meta.len() <= 1 {
             return match wal {
@@ -316,7 +357,7 @@ impl Db {
             stamps,
             start,
             locked,
-            _index: index,
+            _index: index.map(|(f, _)| f),
             promised: (in_header > pages).then_some(in_header),
             missing: AtomicU32::new(u32::MAX),
             page_size,
@@ -685,6 +726,84 @@ mod tests {
         assert_eq!(other.run("DELETE FROM t WHERE a < 100"), "");
         assert_eq!(stamps(&dir.db()), db.stamps);
         assert!(db.changed());
+    }
+
+    /// Between two steps of someone who starts the log anew: the index says so already, but the log is still the old one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn log_about_to_start_anew() {
+        use std::os::unix::fs::FileExt;
+        let dir = Folder::new("about");
+        let mut other = Other::new(&dir.db());
+        for sql in ["PRAGMA journal_mode = WAL", "CREATE TABLE t(a, b UNIQUE)", MANY, "PRAGMA wal_checkpoint(FULL)"] {
+            other.run(sql);
+        }
+        let log = File::options().read(true).write(true).open(dir.0.join("a.db-wal")).unwrap();
+        let shm = File::options().read(true).write(true).open(dir.0.join("a.db-shm")).unwrap();
+        let index = read_index(&shm).unwrap();
+        assert!(index.frames > 10);
+        let mut before = [0; 96];
+        shm.read_exact_at(&mut before, 0).unwrap();
+        let set = |change: &dyn Fn(&mut [u8])| {
+            let mut one = before[..48].to_vec();
+            change(&mut one);
+            let sum = checksum(&one[..40], (0, 0), cfg!(target_endian = "big"));
+            one[40..44].copy_from_slice(&sum.0.to_ne_bytes());
+            one[44..].copy_from_slice(&sum.1.to_ne_bytes());
+            shm.write_all_at(&[&one[..], &one].concat(), 0).unwrap();
+        };
+        let open = || Db::open(&dir.db(), true).map(Option::unwrap);
+        let db = open().unwrap();
+        assert!(db.wal.is_some() && rows(&db) == 5000);
+        drop(db);
+
+        set(&|b| {
+            b[16..20].fill(0);
+            b[35] = b[35].wrapping_add(1);
+        });
+        let db = open().unwrap();
+        assert!(db.wal.is_none());
+        let mut old = vec![0; 40_000];
+        log.read_exact_at(&mut old, 0).unwrap();
+        log.write_all_at(&vec![0x55; old.len()], 0).unwrap();
+        assert_eq!(rows(&db), 5000);
+        assert!(!db.changed());
+        drop(db);
+        log.write_all_at(&old, 0).unwrap();
+
+        // An index and a log that do not belong together, or a damaged log.
+        let damaged = || assert!(open().is_err_and(|e| e.contains("the write-ahead log is damaged")));
+        set(&|b| b[35] = b[35].wrapping_add(1));
+        damaged();
+        set(&|b| b[16..20].copy_from_slice(&(index.frames + 1).to_ne_bytes()));
+        damaged();
+        set(&|_| {});
+        assert!(open().is_ok());
+        log.write_all_at(&[!old[100]], 100).unwrap();
+        damaged();
+        log.write_all_at(&old, 0).unwrap();
+
+        // An index that is not ready, or whose copies differ.
+        set(&|b| b[12] = 0);
+        assert!(read_index(&shm).is_none());
+        set(&|_| {});
+        assert!(read_index(&shm).is_some());
+        for at in [0, 8, 47, 48, 95] {
+            shm.write_all_at(&[!before[at]], at as u64).unwrap();
+            assert!(read_index(&shm).is_none(), "{at}");
+            shm.write_all_at(&before[at..=at], at as u64).unwrap();
+        }
+        let mut wrong = before;
+        wrong[8] ^= 1;
+        wrong[56] ^= 1;
+        shm.write_all_at(&wrong, 0).unwrap();
+        assert!(read_index(&shm).is_none());
+        let time = std::time::Instant::now();
+        assert!(open().is_err_and(|e| e == "another program has locked the database"));
+        assert!(time.elapsed().as_secs() >= 5);
+        shm.write_all_at(&before, 0).unwrap();
+        // Nothing remains locked after that.
+        assert_eq!(other.run("PRAGMA wal_checkpoint(TRUNCATE)"), "0");
     }
 
     /// Nobody uses the log that is there, so that the next one must be able to clear its index.

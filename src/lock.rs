@@ -118,12 +118,13 @@ mod system {
         Ok(holder(db, RESERVED)? != Holder::Nobody)
     }
 
-    /// Keeps the log as it is, though others can add to it, until its index is closed. False if nobody uses the log.
+    /// Keeps the log as it is, though others can add to it, until its index is closed. `None` if nobody uses the log.
     /// Then this does nothing: the first one to come would have to clear the index, and must not find it locked.
-    pub fn log(index: &File) -> Result<bool, String> {
+    /// `read` gets what the index says, or `None` if someone still has to write it.
+    pub fn log<T>(index: &File, read: impl Fn(&File) -> Option<T>) -> Result<Option<T>, String> {
         patiently(|| {
             match holder(index, IN_USE)? {
-                Holder::Nobody => return Ok(Some(false)),
+                Holder::Nobody => return Ok(Some(None)),
                 Holder::Writer => return Ok(None),
                 Holder::Readers => {}
             }
@@ -131,8 +132,11 @@ mod system {
             if !read_lock(index, IN_USE)? {
                 return Ok(None);
             }
-            if read_lock(index, CHECKPOINT)? && read_lock(index, READER)? {
-                return Ok(Some(true));
+            if read_lock(index, CHECKPOINT)?
+                && read_lock(index, READER)?
+                && let Some(x) = read(index)
+            {
+                return Ok(Some(Some(x)));
             }
             // Without the rest, this must not keep anyone from anything.
             [CHECKPOINT, READER, IN_USE].into_iter().try_for_each(|at| unlock(index, at))?;
@@ -152,7 +156,7 @@ mod other {
     pub fn is_reserved(_: &File) -> Result<bool, String> {
         Err(NO.into())
     }
-    pub fn log(_: &File) -> Result<bool, String> {
+    pub fn log<T>(_: &File, _: impl Fn(&File) -> Option<T>) -> Result<Option<T>, String> {
         Err(NO.into())
     }
 }
