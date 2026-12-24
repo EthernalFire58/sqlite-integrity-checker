@@ -413,21 +413,20 @@ fn many_columns() {
 fn empty_nodes() {
     let b = tree("rtree", 2, "", 0, 1);
     let mut variants = vec![];
-    for depth in 0..4 {
-        for levels in 0..4 {
-            // A chain of nodes, each with one cell for the next one.
-            let mut sql = String::new();
-            for no in 1..=levels + 1 {
-                let head = format!("{:04x}{:04x}", if no == 1 { depth } else { 0 }, i32::from(no <= levels));
-                let cell = format!("{:016x}{}", no + 1, "0".repeat(32));
-                let data = format!("CAST(x'{head}{cell}' || zeroblob(932) AS BLOB)");
-                sql += &format!("INSERT OR REPLACE INTO r_node VALUES ({no}, {data});");
-                if no > 1 {
-                    sql += &format!("INSERT INTO r_parent VALUES ({no}, {});", no - 1);
-                }
+    // SQLite's check allows 40 levels below the root, but it cannot read more than 39.
+    for (depth, levels) in (0..16).map(|i| (i / 4, i % 4)).chain([(39, 39), (40, 40), (41, 41)]) {
+        // A chain of nodes, each with one cell for the next one.
+        let mut sql = String::new();
+        for no in 1..=levels + 1 {
+            let head = format!("{:04x}{:04x}", if no == 1 { depth } else { 0 }, i32::from(no <= levels));
+            let cell = format!("{:016x}{}", no + 1, "0".repeat(32));
+            let data = format!("CAST(x'{head}{cell}' || zeroblob(932) AS BLOB)");
+            sql += &format!("INSERT OR REPLACE INTO r_node VALUES ({no}, {data});");
+            if no > 1 {
+                sql += &format!("INSERT INTO r_parent VALUES ({no}, {});", no - 1);
             }
-            variants.push((format!("depth {depth}, {levels} levels"), after(&b, &sql)));
         }
+        variants.push((format!("depth {depth}, {levels} levels"), after(&b, &sql)));
     }
     // A node below the root that has one cell, which ends before it begins, or for a node that is nowhere mentioned.
     let one = |first: u32, last: u32| format!("{first:08x}{last:08x}{first:08x}{last:08x}");
@@ -449,8 +448,8 @@ fn empty_nodes() {
         single.push((format!("depth {depth}, {cell}, {rows}"), after(&b, &sql)));
         assert_eq!(compare_trees(&single[single.len() - 1..]), usize::from(fine), "{depth} {cell} {rows}");
     }
-    // Every depth from 0 to 3, with as many levels.
-    assert_eq!(compare_trees(&variants), 4);
+    // Every depth from 0 to 3, with as many levels, and 39.
+    assert_eq!(compare_trees(&variants), 5);
 }
 
 /// SQLite cannot read a node whose number is not positive. Its check notices that only for the first leaf, and only if
