@@ -159,6 +159,26 @@ fn page_sizes() {
     }
 }
 
+/// A damaged log must not make the program take memory for pages that cannot be there.
+#[test]
+fn far_too_many_pages() {
+    let page = 512;
+    let (old, new) = versions(page);
+    // The pages of the file, and of the log.
+    let there = ((old.len() + new.len()) / page) as u32;
+    for (pages, refused) in [(there + 1, false), (there + (1 << 20), false), (there + (1 << 20) + 1, true), (!0, true)]
+    {
+        let mut db = new.clone();
+        put(&mut db, 28, pages);
+        let mut log = log_of(&db, page, false);
+        let last = log.len() - 24 - page;
+        put(&mut log, last + 4, pages);
+        seal(&mut log, page, false);
+        let e = ours(&old, &log).unwrap_err();
+        assert_eq!(e.contains(&format!("the write-ahead log says there are {pages} pages")), refused, "{pages}: {e}");
+    }
+}
+
 #[test]
 fn every_byte_of_a_log() {
     let page = 512;
