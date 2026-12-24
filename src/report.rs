@@ -75,6 +75,14 @@ impl Report {
         ));
     }
 
+    pub fn virtual_table(&self, name: &str, module: &str) {
+        let how = match module {
+            "fts3" | "fts4" | "fts5" => format!("SQLite can do it with PRAGMA integrity_check('{name}')"),
+            _ => format!("that needs a program with the module {module}"),
+        };
+        self.unverified(format!("{name}: this virtual table was not checked, only the tables behind it; {how}"));
+    }
+
     pub fn unknown_collation(&self, name: &str, collation: &str) {
         self.unverified(format!(
             "{name}: uses collation {collation}, which SQLite does not have; not everything was checked"

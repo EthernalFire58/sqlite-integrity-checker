@@ -36,7 +36,7 @@ my.db: CORRUPT, 2 errors
 | Option | Meaning |
 |---|---|
 | `-q`, `--quiet` | print only problems; with `-a`, not the notes either |
-| `-a`, `--accept-notes` | exit with 0 even if something could not be checked, such as a virtual table or an unknown function. This does not cover [what may be damage](#what-is-not-checked) |
+| `-a`, `--accept-notes` | exit with 0 even if something could not be checked, such as full-text search or an unknown function. This does not cover [what may be damage](#what-is-not-checked) |
 | `-l`, `--lock` | lock the database during the check, so that it cannot change (Linux and macOS) |
 | `-m N`, `--max-errors N` | errors to print per file (default: 100, at most 10,000) |
 | `-j N`, `--threads N` | number of threads (default: 4 per core, as some wait for the disk, up to 64, or 1 per core if that is more) |
@@ -48,6 +48,12 @@ my.db: CORRUPT, 2 errors
 | 2 | no verdict: a file could not be checked, or only in part, or it changed meanwhile |
 
 With several files, it is the highest of these.
+
+In a script, for example to test backups:
+
+```
+sqlite-parcheck --quiet backups/*.db || echo "a backup is damaged, or could not be checked"
+```
 
 **Is another program using the database?** Then use `--lock`. It takes the same locks as a reader of SQLite, so other
 programs can go on reading, and with a write-ahead log (WAL mode) also writing. The log grows meanwhile, as nothing can
@@ -90,6 +96,8 @@ memory yet, the disk sets the pace.
   and generated columns
 - `UNIQUE`, `NOT NULL`, `CHECK` and `STRICT`
 - The definitions of all tables, indexes, views and triggers, with SQLite's exact grammar
+- R-Trees, which GeoPackage and other files with maps use as spatial indexes: all nodes, the boxes around them, and that
+  no row is missing
 - `WITHOUT ROWID` tables, `NOCASE` and `RTRIM`, UTF-16, databases with a write-ahead log
 
 ## What is not checked
@@ -97,8 +105,9 @@ memory yet, the disk sets the pace.
 If any of this occurs in a database, the output has a `note:` that says so, and the exit status is 2. With
 `--accept-notes`, it is 0, except for the kinds in the second list.
 
-- The contents of virtual tables, such as full-text search (FTS) and R-Trees. The ordinary tables behind them are
-  checked. SQLite can check the rest quickly: `PRAGMA integrity_check('name_of_the_virtual_table')`.
+- The contents of full-text search (FTS) and of all other virtual tables except R-Trees. The ordinary tables behind them
+  are checked. For FTS, SQLite can check the rest quickly: `PRAGMA integrity_check('name_of_the_virtual_table')`.
+- R-Trees whose own tables have triggers, which SQLite never creates
 - Values of expressions with functions other than `abs`, `coalesce`, `glob`, `hex`, `ifnull`, `iif`, `instr`, `json_extract`,
   `json_valid`, `length`, `like`, `likely`, `lower`, `ltrim`, `max`, `min`, `nullif`, `replace`, `round`, `rtrim`, `sign`, `substr`,
   `trim`, `typeof`, `upper`, and the operators `->` and `->>`, or that turn floating-point numbers or blobs into text
@@ -140,11 +149,11 @@ collection of damaged databases that its developers keep from fuzzing. Then it c
 
 | SQLite | sqlite-parcheck | Databases |
 |---|---|---|
-| damaged | damaged | 15,840 |
-| damaged | could not be checked completely | 1,243 |
-| sound | sound | 12,420 |
-| sound | could not be checked completely | 85 |
-| sound | virtual tables not checked | 5,027 |
+| damaged | damaged | 15,866 |
+| damaged | could not be checked completely | 1,217 |
+| sound | sound | 13,333 |
+| sound | could not be checked completely | 86 |
+| sound | virtual tables not checked | 4,113 |
 | sound | an unused page, which SQLite's tests had set aside for locks | 37 |
 | | **Differ** | **0** |
 
@@ -158,7 +167,8 @@ SQLite found 2,340,684 of them damaged. This program called 1,683,930 of those d
 and none sound. It also reported 2,513 files that SQLite accepts, two thirds of them for a freelist that SQLite did not look at.
 
 **3. Random databases.** Tables, indexes, constraints and data made up at random, sound and damaged. Also random SQL
-expressions, half of them broken: they must be accepted by both or by none, and have the same value in both.
+expressions, half of them broken: they must be accepted by both or by none, and have the same value in both. And R-Trees
+with changed bytes: in 48,000 of them, this program missed nothing that SQLite found.
 
 **4. All combinations.** Chance rarely hits the one value that matters. So these tests leave nothing out within some
 limits: every value of each number in the page headers of a small database, of each byte at the start of a cell, and of
@@ -226,6 +236,8 @@ FUZZ_SEED=42 FUZZ_ROUNDS=20000 SCHEMA_ROUNDS=2000 EXPR_ROUNDS=500000 GRAMMAR_DEP
   surplus bytes in a record.
 - It also reports damage that SQLite only notices when it looks for something else than the rows of the table: pages of an
   index in the wrong order, and entries that equal the row only for the collation of the index, such as `ABC` for `abc`.
+- If one entry of an R-Tree is overwritten by a copy of another one in the same node, a row is lost, or many. SQLite only
+  counts the entries and overlooks that; this program does not. The tests let SQLite read the R-Tree to confirm it.
 - With several threads, which of two owners of the same page is named may change from run to run. The verdict does not.
 - SQLite skips the `CHECK` constraints if it opens the database read-only, as in `sqlite3 -readonly`. This program
   checks them.

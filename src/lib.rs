@@ -13,6 +13,7 @@ mod lock;
 mod pager;
 mod query;
 mod report;
+mod rtree;
 mod schema;
 mod sql;
 mod value;

@@ -96,18 +96,31 @@ pub struct Index {
     pub filter: Option<Expr>,
 }
 
-/// The name of the virtual table that `sql` creates.
-pub fn virtual_table(sql: &str) -> Option<String> {
+pub struct Virtual {
+    pub name: String,
+    /// What implements it, in lower case.
+    pub module: String,
+    /// The parameters, except for empty ones, which SQLite ignores.
+    pub args: Vec<String>,
+}
+
+/// The virtual table that `sql` creates.
+pub fn virtual_table(sql: &str) -> Option<Virtual> {
     let t = tokenize(sql);
     let mut c = Cur::new(&t);
     c.need(&["create", "virtual", "table"])?;
     if_not_exists(&mut c)?;
-    let name = c.name()?;
+    let name = c.name()?.to_string();
     c.need(&["using"])?;
-    c.name()?;
+    let module = c.name()?.to_ascii_lowercase();
+    let mut args = vec![];
     if c.sym("(") {
-        let mut depth = 1;
+        let (mut depth, mut from) = (1, c.i);
         while depth > 0 {
+            if depth == 1 && (c.at_sym(",") || c.at_sym(")")) {
+                args.extend(Some(c.text(from)).filter(|a| c.i > from && !a.is_empty()).map(str::to_string));
+                from = c.i + 1;
+            }
             match c.next()? {
                 Tok::Sym("(") => depth += 1,
                 Tok::Sym(")") => depth -= 1,
@@ -117,7 +130,7 @@ pub fn virtual_table(sql: &str) -> Option<String> {
         }
     }
     c.end()?;
-    Some(name.to_string())
+    Some(Virtual { name, module, args })
 }
 
 pub fn if_not_exists(c: &mut Cur) -> Option<()> {

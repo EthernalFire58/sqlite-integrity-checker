@@ -10,7 +10,8 @@ use crate::hash::Hash;
 use crate::pager::{Db, PtrKind};
 use crate::query;
 use crate::report::Report;
-use crate::schema::{Default as ColDefault, Generated, Index, Key, KeyPart, Table, virtual_table};
+use crate::rtree;
+use crate::schema::{Default as ColDefault, Generated, Index, Key, KeyPart, Table, Virtual, virtual_table};
 use crate::value::{Coll, Encoding, Val, be32, schema_text, text_to_number};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -18,17 +19,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 #[derive(Clone, Copy, Default, PartialEq)]
-struct Sum {
-    n: u64,
+pub struct Sum {
+    pub n: u64,
     a: u64,
     b: u64,
 }
 
 impl Sum {
-    fn add(&mut self, h: u64) {
+    pub fn add(&mut self, h: u64) {
         self.merge(Sum { n: 1, a: h, b: (h ^ (h >> 32)).wrapping_mul(h | 1) });
     }
-    fn merge(&mut self, o: Sum) {
+    pub fn merge(&mut self, o: Sum) {
         self.n += o.n;
         self.a = self.a.wrapping_add(o.a);
         self.b = self.b.wrapping_add(o.b);
@@ -690,6 +691,7 @@ impl Checker<'_> {
         let mut max_root = 1;
         // The kind and position of whatever can be read from or have triggers.
         let mut sources: HashMap<String, (&str, i64)> = HashMap::new();
+        let mut rtrees = vec![];
         // Two names of the schema itself are taken.
         let mut seen: HashSet<_> = ["sqlite_master", "sqlite_schema"].map(|n| (false, false, n.to_string())).into();
         for o in &objects {
@@ -712,13 +714,13 @@ impl Checker<'_> {
             }
             match kind {
                 "virtual table" => match virtual_table(text) {
-                    Some(n) => {
-                        self.same(o, &n, &n);
-                        self.report.unverified(format!(
-                            "{0}: this virtual table was not checked, only the tables behind it; \
-                             SQLite can do it with PRAGMA integrity_check('{0}')",
-                            o.name
-                        ));
+                    Some(v) => {
+                        self.same(o, &v.name, &v.name);
+                        if rtree::is_rtree(&v) {
+                            rtrees.push((o, v));
+                        } else {
+                            self.report.virtual_table(&o.name, &v.module);
+                        }
                     }
                     // Variables as in Tcl can stand there, which are not understood here.
                     None if text.contains(['$', '@', ':', '#']) => self.report.not_understood(&o.name),
@@ -737,12 +739,14 @@ impl Checker<'_> {
                 sources.insert(lower(&o.name), (kind, o.rowid));
             }
         }
+        let mut triggered = HashSet::new();
         for o in objects.iter().filter(|o| o.kind == "trigger") {
             let Some(t) = o.sql.as_deref().and_then(query::trigger) else {
                 self.report.not_understood(&o.name);
                 continue;
             };
             self.same(o, &t.name, &t.table);
+            triggered.insert(lower(&t.table));
             let ok = match sources.get(&lower(&t.table)) {
                 Some(("table", at)) => !t.instead && !lower(&t.table).starts_with("sqlite_") && *at < o.rowid,
                 Some(("view", at)) => t.instead && *at < o.rowid,
@@ -778,6 +782,10 @@ impl Checker<'_> {
                 })
             },
         );
+        rtrees.par_iter().for_each(|(o, v)| {
+            let part = |name: &str| groups.get(&lower(name)).and_then(|g| g.0);
+            self.rtree(o, v, part, |name| triggered.contains(&lower(name)));
+        });
         self.pages(max_root);
         if let (None, Some(p)) = (self.db.promised, self.db.missing()) {
             // SQLite does the same, or reports an I/O error, depending on how it reads the page.
@@ -785,6 +793,45 @@ impl Checker<'_> {
                 .suspicious(format!("the file ends before the end of page {p}; what is missing was taken to be zeros"));
         }
         stats.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn rtree<'o>(
+        &self,
+        o: &Object,
+        v: &Virtual,
+        find: impl Fn(&str) -> Option<&'o Object>,
+        has_trigger: impl Fn(&str) -> bool,
+    ) {
+        let parts = rtree::PARTS.map(|end| {
+            let name = format!("{}{end}", v.name);
+            let part = find(&name);
+            if part.is_none() {
+                self.report.error(|| format!("{}: there is no table {name}", o.name));
+            }
+            part
+        });
+        let [Some(a), Some(b), Some(c)] = parts else { return };
+        let table = |o: &Object| Table::parse(o.sql.as_deref()?, self.db.encoding, self.db.descending());
+        let shape = rtree::shape(v);
+        let (Some(shape), Some(a_), Some(b_), Some(c_)) = (shape, table(a), table(b), table(c)) else {
+            return self.report.not_understood(&o.name);
+        };
+        let statistics = find("sqlite_stat1").map(table);
+        if statistics.as_ref().is_some_and(Option::is_none)
+            || !rtree::suits(shape, &[a_, b_, c_], statistics.flatten().as_ref())
+        {
+            return self.report.not_understood(&o.name);
+        }
+        if [a, b, c].iter().any(|t| has_trigger(&t.name)) {
+            // SQLite prepares to change these tables as soon as it opens the R-Tree. It fails if a trigger does.
+            self.report.unverified(format!("{}: SQLite may not open it, as its own tables have triggers", o.name));
+        }
+        if !self.sound.load(Relaxed) {
+            return self.report.note(format!("{}: this R-Tree was not checked because of the errors above", o.name));
+        }
+        if let (Some(a), Some(b), Some(c)) = (self.root(a), self.root(b), self.root(c)) {
+            rtree::check(self.db, self.report, &o.name, shape, [a, b, c]);
+        }
     }
 
     fn root(&self, o: &Object) -> Option<u32> {

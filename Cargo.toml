@@ -1,6 +1,6 @@
 [package]
 name = "sqlite-parcheck"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Fast, multi-core integrity checker for SQLite databases: a parallel PRAGMA integrity_check, in safe Rust"
