@@ -599,6 +599,9 @@ struct Object {
     stored: [Option<String>; 3],
 }
 
+/// The table for the last numbers of AUTOINCREMENT.
+const SEQUENCE: &str = "sqlite_sequence";
+
 struct SchemaVisit<'a>(&'a Report, Encoding);
 
 impl Visit for SchemaVisit<'_> {
@@ -688,6 +691,10 @@ impl Checker<'_> {
         if let Some(n) = self.db.promised {
             self.report.error(|| format!("the file is too short: {} pages instead of {n}", self.db.pages));
         }
+        // SQLite then takes UTF-8 in some places, and refuses the file in others, such as ATTACH.
+        if let Some(e) = self.db.no_encoding {
+            self.report.error(|| format!("the file header has {e}, which is not a text encoding"));
+        }
         let schema = SchemaVisit(self.report, self.db.encoding);
         let objects = self.walk("sqlite_schema", 1, Kind::Rowid, &schema).acc;
         let lower = |s: &str| s.to_ascii_lowercase();
@@ -773,9 +780,9 @@ impl Checker<'_> {
             }
         }
         // Where SQLite keeps the last numbers of AUTOINCREMENT. Without this, or with another shape, it refuses to add rows.
-        let numbers = groups.get("sqlite_sequence").and_then(|g| g.0).is_some_and(|o| {
+        let numbers = groups.get(SEQUENCE).and_then(|g| g.0).is_some_and(|o| {
             let t = o.sql.as_deref().and_then(|s| Table::parse(s, self.db.encoding, self.db.descending()));
-            t.is_none_or(|t| t.name == "sqlite_sequence" && !t.without_rowid && t.cols.len() == 2)
+            t.is_none_or(|t| t.name == SEQUENCE && !t.without_rowid && t.cols.len() == 2)
         });
         let stats = Mutex::new(Stats::default());
         rayon::join(
@@ -872,12 +879,18 @@ impl Checker<'_> {
         };
         // For a trigger, it stores the name of the table as it was typed.
         let placed = if o.kind == "trigger" { of.eq_ignore_ascii_case(table) } else { of == table };
-        if !(kind == o.kind && named && placed) {
+        // This one cannot be dropped, and VACUUM only looks whether it has exactly this name.
+        let fits = if o.kind == "table" && name.eq_ignore_ascii_case(SEQUENCE) {
+            own == SEQUENCE && of.eq_ignore_ascii_case(SEQUENCE)
+        } else {
+            kind == o.kind && named && placed
+        };
+        if !fits {
             self.report.error(|| format!("{}: schema entry does not match its definition", o.name));
         }
         // SQLite reads it in any case, but VACUUM looks for this, and leaves out the others without a word. It copies
         // virtual tables in another way, and makes a new sqlite_sequence.
-        let made = kind == "index" || kind == "table" && o.root > 0 && own != "sqlite_sequence";
+        let made = kind == "index" || kind == "table" && o.root > 0 && own != SEQUENCE;
         if made && o.sql.as_ref().is_some_and(|s| !s.starts_with("CRE")) {
             self.report
                 .error(|| format!("{}: the definition does not begin with CREATE; VACUUM would drop it", o.name));
@@ -906,6 +919,11 @@ impl Checker<'_> {
             return self.structure(o);
         };
         self.same(o, &table.name, &table.name);
+        // SQLite looks for this whenever a table gets another name, and when one with AUTOINCREMENT is dropped.
+        if table.name.eq_ignore_ascii_case(SEQUENCE) && !table.cols.iter().any(|c| c.name.eq_ignore_ascii_case("name"))
+        {
+            self.report.error(|| format!("{}: it has no column name, so that no table can be renamed", o.name));
+        }
         if table.autoincrement && !numbers {
             self.report.error(|| {
                 format!("{}: AUTOINCREMENT needs the table sqlite_sequence(name,seq), which is missing", o.name)

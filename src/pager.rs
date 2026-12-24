@@ -54,6 +54,8 @@ pub struct Db {
     pub pages: u32,
     pub header: Vec<u8>,
     pub encoding: Encoding,
+    /// What the header says instead of an encoding, where SQLite does not take it for one.
+    pub no_encoding: Option<u32>,
     seen: Vec<AtomicU8>,
     ptrs: Vec<AtomicU64>,
 }
@@ -362,6 +364,8 @@ impl Db {
             usable,
             pages,
             encoding,
+            // Without any table, it can be 0.
+            no_encoding: Some(field(56)).filter(|e| *e != 0 && e % 4 == 0),
             seen: std::iter::repeat_with(AtomicU8::default).take(slots).collect(),
             ptrs: std::iter::repeat_with(AtomicU64::default).take(if auto_vacuum { slots } else { 0 }).collect(),
             header,

@@ -479,7 +479,7 @@ fn table_of_the_last_numbers() {
         ("DELETE FROM sqlite_sequence".into(), true),
         ("INSERT INTO sqlite_sequence VALUES ('t', 1), ('t', 'x'), (NULL, NULL), ('gone', 7)".into(), true),
         (other("CREATE TABLE sqlite_sequence(name,seq)"), true),
-        (other("CREATE TABLE sqlite_sequence(a TEXT, b INT)"), true),
+        (other("CREATE TABLE sqlite_sequence(NAME TEXT, b INT)"), true),
         (other("CREATE TABLE SQLITE_sequence(name,seq)"), false),
         (other("CREATE TABLE sqlite_sequence(name\u{c}seq)"), false),
         (other("CREATE TABLE sqlite_sequence(name)"), false),
@@ -1287,4 +1287,72 @@ fn long_texts_and_types() {
     let count = |v| seen.iter().filter(|s| **s == v).count();
     println!("{} sound, {} damaged, {} not verified", count(Some(true)), count(Some(false)), count(None));
     assert!(count(Some(true)) > 200 && count(Some(false)) > 200);
+}
+
+/// Two databases with something of everything, and each of their bits changed. SQLite's check overlooks many of these
+/// changes, so it has to use what is called sound here: it reads everything, adds rows, renames, drops, and so on.
+#[test]
+fn every_bit() {
+    let bases = [
+        "PRAGMA page_size = 512; CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, a UNIQUE, b);
+         CREATE INDEX i ON t(b); CREATE VIEW v AS SELECT a FROM t; CREATE TABLE w(k PRIMARY KEY, b) WITHOUT ROWID;
+         CREATE TRIGGER g AFTER UPDATE ON t BEGIN SELECT 1; END; CREATE VIRTUAL TABLE r USING rtree(id, x, y);
+         INSERT INTO t(a, b) VALUES ('x', 2), (3.5, 'four'), (NULL, x'05'); INSERT INTO w VALUES (1, 2), ('k', NULL);
+         INSERT INTO r VALUES (1, 2, 3), (2, -5, 0.5);",
+        "PRAGMA page_size = 1024; PRAGMA encoding = 'UTF-16le'; PRAGMA auto_vacuum = 1;
+         CREATE TABLE p(x INT NOT NULL CHECK (x < 99), y TEXT DEFAULT 'q', z AS (x + 1) STORED, PRIMARY KEY (y, x DESC));
+         CREATE INDEX j ON p(z, y COLLATE NOCASE) WHERE x > 1; CREATE UNIQUE INDEX e ON p(x * 2);
+         CREATE TABLE gone(x); INSERT INTO gone VALUES (zeroblob(3000)); INSERT INTO p(x, y) VALUES (1, 'a'), (2, 'B');
+         INSERT INTO p(x, y) VALUES (3, printf('%.*c', 700, 'c')); DROP TABLE gone;
+         CREATE TABLE s(n INTEGER PRIMARY KEY, m ANY, o INT REFERENCES s(n)) STRICT;
+         INSERT INTO s VALUES (5, zeroblob(1500), 5), (6, NULL, 5);",
+    ];
+    let number = |name: &str, default: usize| std::env::var(name).map_or(default, |v| v.parse().unwrap());
+    // SQLite never writes a name as a BLOB. With some of them, it goes wrong in UTF-16 only.
+    let blobs = |p: &std::path::Path| {
+        let sql = "SELECT count(*) FROM sqlite_schema WHERE 'blob' IN (typeof(type), typeof(name), typeof(tbl_name))";
+        Connection::open(p).unwrap().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap() > 0
+    };
+    // All of them take a quarter of an hour.
+    let (step, first) = (number("BIT_STEP", 41), number("FUZZ_SEED", 0));
+    for base in bases {
+        let b = file(base);
+        let bits: Vec<usize> = (first % step..8 * b.len()).step_by(step).collect();
+        let results: Vec<_> = bits
+            .par_iter()
+            .map(|&bit| {
+                let t = Temp::new("bit");
+                let (mut b, at) = (b.clone(), bit / 8);
+                b[at] ^= 1 << (bit % 8);
+                std::fs::write(&t.0, &b).unwrap();
+                let ours = sqlite_parcheck::check_file(&t.0);
+                let errors = ours.as_ref().map_or(0, |o| o.error_count);
+                let sound = ours.as_ref().is_ok_and(|o| o.error_count == 0 && !o.incomplete);
+                let theirs = sqlite_verdict(&t.0);
+                let breaks = || [what_breaks(&t.0), trouble(&t.0).err().into_iter().collect()].concat();
+                let problem = match (sound, theirs == Ok(vec![])) {
+                    (true, false) => Some(format!("missed: {theirs:?}")),
+                    // A file for a later version of SQLite can only be read. And views and triggers may use what does
+                    // not exist.
+                    (true, true) => breaks().into_iter().find(|p| {
+                        let unknown =
+                            p.contains("error in view v: ") || p.contains("error in trigger g: no such column");
+                        // VACUUM fails like this, too, for sound databases that SQLite made with
+                        // SQLITE_DBCONFIG_LEGACY_FILE_FORMAT, if they have generated columns and DESC.
+                        let legacy = (44..48).contains(&at) && p.contains("has 2 columns but 3 values were supplied");
+                        !(unknown || legacy || at == 18 && p.contains("readonly"))
+                    }),
+                    (false, true) if errors > 0 && !blobs(&t.0) && breaks().is_empty() => {
+                        Some(format!("only here: {:?}", ours.unwrap().errors))
+                    }
+                    _ => None,
+                };
+                let around = String::from_utf8_lossy(&b[at.saturating_sub(9)..(at + 9).min(b.len())]).into_owned();
+                (sound, problem.map(|p| format!("byte {at}, bit {}, {around:?}: {p}", bit % 8)))
+            })
+            .collect();
+        let problems: Vec<_> = results.iter().filter_map(|r| r.1.as_ref()).collect();
+        println!("{} changes, {} of them sound", results.len(), results.iter().filter(|r| r.0).count());
+        assert!(problems.is_empty(), "{} problems: {:#?}", problems.len(), &problems[..problems.len().min(400)]);
+    }
 }

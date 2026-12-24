@@ -247,6 +247,19 @@ pub fn trouble(p: &Path) -> Result<(), String> {
     if everything() < before {
         return Err("something is lost after VACUUM".into());
     }
+    // Used together with another database. The other encodings are for UTF-16.
+    let encoding: String = c.query_row("PRAGMA encoding", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let both = Connection::open_in_memory().map_err(|e| e.to_string())?;
+    both.execute_batch(&format!("PRAGMA encoding = '{encoding}'; CREATE TABLE t(a)")).map_err(|e| e.to_string())?;
+    let r = both
+        .execute("ATTACH ? AS other", [p.to_str().unwrap_or_default()])
+        .and_then(|_| both.query_row("SELECT count(*) FROM other.sqlite_schema", [], |r| r.get::<_, i64>(0)));
+    // A view or trigger that names the database, as in main.t, only works where the database has that name.
+    if let Err(e) = r.map_err(|e| e.to_string())
+        && !e.contains(" cannot reference objects in database ")
+    {
+        return Err(format!("ATTACH: {e}"));
+    }
     // Not before it, as this repairs what VACUUM would stumble over.
     write("REINDEX").map_err(|e| e.1)?;
     match run("PRAGMA integrity_check").map_err(|e| e.1)? {
@@ -260,6 +273,10 @@ pub fn trouble(p: &Path) -> Result<(), String> {
 /// Its check overlooks changed types and names in the schema, but then rows remain that belong to nothing, and it cannot
 /// open the database any more.
 pub fn survives(original: &Path) -> bool {
+    what_breaks(original).is_empty()
+}
+
+pub fn what_breaks(original: &Path) -> Vec<String> {
     let tables = "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type <> 'shadow' \
                   AND name NOT LIKE 'sqlite~_%' ESCAPE '~' ORDER BY name";
     let drops = [
@@ -277,7 +294,9 @@ pub fn survives(original: &Path) -> bool {
         let list = |sql: &str| -> rusqlite::Result<Vec<String>> {
             Connection::open(&t.0)?.prepare(sql)?.query_map([], |r| r.get(0))?.collect()
         };
-        let run = |sql: &str| Connection::open(&t.0)?.execute_batch(&format!("PRAGMA foreign_keys = 0; {sql}"));
+        let run = |sql: &str| {
+            Connection::open(&t.0)?.execute_batch(&format!("PRAGMA foreign_keys = 0; PRAGMA synchronous = 0; {sql}"))
+        };
         if other == "RENAME" {
             for name in list(&tables.replace("type <> 'shadow'", "type = 'table'"))? {
                 let name = name.replace('"', "\"\"");
@@ -301,18 +320,37 @@ pub fn survives(original: &Path) -> bool {
         }
         Ok(list("SELECT 'x' FROM sqlite_schema WHERE CAST(name AS TEXT) NOT LIKE 'sqlite~_%' ESCAPE '~'")?.is_empty())
     };
-    [("VACUUM", &drops[..0]), ("RENAME", &drops[..0]), ("", &drops), ("", &drops[2..])]
-        .iter()
-        .all(|(other, d)| attempt(other, d).unwrap_or(false))
+    let ways = [("VACUUM", &drops[..0]), ("RENAME", &drops[..0]), ("DROP", &drops), ("DROP TABLE", &drops[2..])];
+    let result = |(way, d): &(&str, &[(&str, &str)])| match attempt(way, d) {
+        Ok(true) => None,
+        Ok(false) => Some(format!("{way}: not what it was")),
+        Err(e) => Some(format!("{way}: {e}")),
+    };
+    ways.iter().filter_map(result).collect()
 }
 
 /// Whether these errors are only about the texts of the schema, and SQLite, which does not see them, really fails later.
 pub fn broken_later(p: &Path, errors: &[String]) -> bool {
-    let texts = ["schema entry does not match its definition", "VACUUM would drop it"];
-    let only = |texts: &[&str]| !errors.is_empty() && errors.iter().all(|e| texts.iter().any(|t| e.ends_with(t)));
-    only(&texts) && !survives(p)
-        || only(&["sqlite_sequence(name,seq), which is missing"])
-            && trouble(p).is_err_and(|e| e.starts_with("no row can be added"))
+    // Each error needs its own proof.
+    let any = |texts: &[&str]| errors.iter().any(|e| texts.iter().any(|t| e.ends_with(t)));
+    let encoding = ["which is not a text encoding"];
+    let rows = ["sqlite_sequence(name,seq), which is missing"];
+    let rename = ["so that no table can be renamed"];
+    let other = ["schema entry does not match its definition", "VACUUM would drop it"];
+    let known = [&encoding[..], &rows, &rename, &other].concat();
+    let attached = || {
+        let c = Connection::open_in_memory().unwrap();
+        // A database without tables has no encoding yet.
+        c.execute_batch("PRAGMA encoding = 'UTF-8'; CREATE TABLE t(a)").unwrap();
+        c.execute("ATTACH ? AS other", [p.to_str().unwrap()])
+            .and_then(|_| c.execute_batch("SELECT * FROM other.sqlite_schema"))
+    };
+    !errors.is_empty()
+        && errors.iter().all(|e| known.iter().any(|t| e.ends_with(t)))
+        && (!any(&encoding) || attached().is_err_and(|e| e.to_string().contains("same text encoding")))
+        && (!any(&rows) || trouble(p).is_err_and(|e| e.starts_with("no row can be added")))
+        && (!any(&rename) || what_breaks(p).iter().any(|e| e == "RENAME: no such column: name"))
+        && (!any(&other) || !survives(p))
 }
 
 pub fn schemas() -> Vec<(&'static str, &'static str)> {

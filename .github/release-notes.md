@@ -11,6 +11,7 @@ SQLite show that it fails later:
   which searches miss rows, or with a depth that is wrong, so that nothing can be added.
 - **A damaged or missing table `sqlite_sequence`**, without which nothing can be added to tables with `AUTOINCREMENT`.
 - **Surplus values in an index of a table `WITHOUT ROWID`**, with which `VACUUM` fails.
+- **A text encoding in the file header that does not exist**, with which SQLite refuses `ATTACH`.
 
 Two mistakes are fixed. A virtual table whose definition begins with a space was called sound, although SQLite does not open
 such a database. And a small file made on purpose could take all memory, so that the program was aborted.

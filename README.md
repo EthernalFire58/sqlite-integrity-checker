@@ -153,8 +153,8 @@ collection of damaged databases that its developers keep from fuzzing. Then it c
 | damaged | damaged | 14,483 |
 | damaged | refused, for example as "not a SQLite database" | 1,387 |
 | damaged | could not be checked completely | 1,213 |
-| sound | sound | 13,327 |
-| sound, but SQLite itself fails with it later | damaged | 6 |
+| sound | sound | 13,325 |
+| sound, but SQLite itself fails with it later | damaged | 8 |
 | sound | could not be checked completely | 86 |
 | sound | virtual tables not checked | 4,113 |
 | sound | an unused page, which SQLite's tests had set aside for locks | 37 |
@@ -184,6 +184,11 @@ files and 7.1 million definitions, and the verdict must be that of SQLite each t
 that SQLite overlooks. For defaults, columns and keys, the meaning is compared, too. When random damage finds a mistake,
 its whole kind is tested this way. That has found more than a dozen further mistakes that millions of random files had
 missed.
+
+The latest of these tests changes each single bit of two small databases, 151,552 in all. SQLite's check overlooks many of
+these changes. So SQLite has to use each database that this program calls sound: read it, add rows, rename and drop tables,
+run `VACUUM`, and attach it to another database. If that fails because of the damage, the test fails. A normal run tries
+some of the bits, and `BIT_STEP=1` all of them.
 
 **5. Older versions of SQLite.** A value counts as certain only if every version gets the same.
 [`tests/versions/run.sh`](tests/versions/run.sh) computes almost a million expressions with nine older versions, from
@@ -254,10 +259,12 @@ FUZZ_SEED=42 FUZZ_ROUNDS=20000 SCHEMA_ROUNDS=2000 EXPR_ROUNDS=500000 GRAMMAR_DEP
 - The same goes for changed names and types in the schema, such as `T` for `t` in the column `tbl_name`. SQLite's check
   does not mind. But when the table is dropped later, rows of the schema remain, and the database cannot be opened any
   more. If a definition does not begin with `CREATE` in capital letters, `VACUUM` leaves out the table, with all rows and
-  without a word. And without a proper table `sqlite_sequence`, nothing can be added to a table with `AUTOINCREMENT`. The
+  without a word. And without a proper table `sqlite_sequence`, nothing can be added to a table with `AUTOINCREMENT`, or no
+  table can be renamed. If the file header has a text encoding that does not exist, SQLite refuses `ATTACH`. The
   tests let SQLite do all of this to confirm it.
 - A few definitions that SQLite reads, but would not accept again, are not errors for either program. `VACUUM` can fail with
-  them.
+  them. It also fails for some sound databases in the old file format (`SQLITE_DBCONFIG_LEGACY_FILE_FORMAT`) that have
+  generated columns and an index with `DESC`. That is a mistake in SQLite, not damage.
 - With several threads, which of two owners of the same page is named may change from run to run. The verdict does not.
 - SQLite skips the `CHECK` constraints if it opens the database read-only, as in `sqlite3 -readonly`. This program
   checks them.
