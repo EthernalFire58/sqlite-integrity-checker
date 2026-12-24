@@ -494,6 +494,12 @@ mod tests {
         }
     }
 
+    #[test]
+    fn page_sizes() {
+        let valid: Vec<usize> = (0..200_000).filter(|&n| valid_page_size(n)).collect();
+        assert_eq!(valid, [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]);
+    }
+
     /// Whatever another program does to the database or its journal is noticed.
     #[test]
     fn notices_changes() {

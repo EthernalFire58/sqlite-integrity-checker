@@ -227,7 +227,7 @@ fn order_of_entries() {
             if b[p] < 5 || b[p] == 10 || b[at] > 125 {
                 continue;
             }
-            for v in [0, 1, b[at] - 2, b[at] - 1, b[at] + 1, b[at] + 2, 127] {
+            for v in [0, 1, b[at].wrapping_sub(2), b[at] - 1, b[at] + 1, b[at] + 2, 127] {
                 let mut c = b.clone();
                 c[at] = v;
                 variants.push((format!("page {}, type {}: entry {i}: {} is now {v}", p / PAGE + 1, b[p], b[at]), c));

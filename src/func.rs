@@ -622,6 +622,12 @@ mod tests {
             .chain([r#"'{"a":1 , "b":2}' ->> 'b'"#.into(), r#"'{ "a" : 1,"b" :[ 2 ]}' -> 'b'"#.into()])
             .collect();
         assert_eq!(compare_all("words", &words), words.len());
+        let numbers = ["1e+5", "1E+5", "1e-5", "-1e5", "1.5e+3"].map(|n| format!("'[{n}]' ->> 0"));
+        assert_eq!(compare_all("numbers", &numbers), numbers.len());
+        // Whether an escaped key is the wanted one: versions differ.
+        let keys = [r#"{"\u0061":1}"#, r#"{"\u0061":1,"a":2}"#, r#"{"a":2,"\u0061":1}"#, r#"{"b\n":1,"a":2}"#];
+        let keys: Vec<_> = keys.iter().map(|k| format!("json_extract('{k}', '$.a')")).collect();
+        assert_eq!(compare_all("keys", &keys), 0);
         // Half a pair, or what is none: versions differ, or could.
         let halves = [r"\ud83d", r"\ude00", r"\ud83d\u0041", r"\ud83dA", r"\u0041\ude00", r"\u0000"];
         let halves: Vec<_> = halves.iter().map(|t| format!(r#"'["{t}"]' ->> 0"#)).collect();
@@ -655,6 +661,8 @@ mod tests {
             ("$.a.b[0]", Some(vec![Step::Key("a"), Step::Key("b"), Step::Index(0)])),
             ("$.\"x.y\"[#-2]", Some(vec![Step::Key("x.y"), Step::Last(2)])),
             ("$.a\"", None),
+            ("$.\"\"", None),
+            ("$.\"a\\b\"", None),
             ("$[1", None),
             ("$[1234567890]", None),
             ("a", None),
