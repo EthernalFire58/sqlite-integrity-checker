@@ -30,7 +30,7 @@ jobs:
           FUZZ_ROUNDS: 5000
           SCHEMA_ROUNDS: 1000
           EXPR_ROUNDS: 300000
-        run: cargo test --release --lib --test corrupt --test random_schema -- --nocapture
+        run: cargo test --release --lib --test corrupt --test random_schema --test rtree -- --nocapture
       - name: Program
         shell: bash
         run: |
