@@ -28,11 +28,15 @@ fn compare(name: &str, path: &Path, bytes: &[u8]) -> Result<&'static str, String
         Err(_) if !sound => Ok("damaged for both"),
         Ok(o) if !sound && o.error_count > 0 => Ok("damaged for both"),
         Ok(o) if !sound && o.incomplete => Ok("damaged, here: could not be checked completely"),
-        Ok(o) if sound && o.error_count == 0 && !o.incomplete => Ok("sound for both"),
+        Ok(o) if sound && o.error_count == 0 && !o.incomplete => match trouble(path) {
+            Ok(()) => Ok("sound for both"),
+            Err(e) => Err(format!("{name}: sound for both, but {e}")),
+        },
         Ok(o) if sound && o.error_count == 0 && o.notes.iter().any(|n| n.contains("virtual table")) => {
             Ok("sound, here: virtual tables not checked")
         }
         Ok(o) if sound && o.error_count == 0 => Ok("sound, here: could not be checked completely"),
+        Ok(o) if sound && broken_later(path, &o.errors) => Ok("sound, but it breaks when something is dropped"),
         Ok(o) if sound && moved_lock_page(bytes, &o.errors) => Ok("sound, but with a lock page elsewhere"),
         o => Err(format!("{name}\n  here: {:?}\n  SQLite: {theirs:?}", o.map(|o| (o.errors, o.notes)))),
     }
@@ -80,7 +84,7 @@ fn finish(what: &str, kinds: &BTreeMap<&str, u32>, mut wrong: Vec<String>) {
         println!("{n:7}  {k}");
     }
     let n = wrong.len();
-    wrong.truncate(20);
+    wrong.truncate(std::env::var("SHOW").map_or(20, |n| n.parse().unwrap()));
     assert!(n == 0, "{n} differ\n{}", wrong.join("\n"));
     assert!(kinds.get("damaged for both") > Some(&500), "too few files");
 }
@@ -141,7 +145,16 @@ fn same_verdict_after_damage() {
                     "damaged, here: could not be checked completely"
                 }
                 (false, true) => "damaged for both",
-                (true, false) => "no harm for both",
+                (true, false) => {
+                    if let Err(e) = trouble(&t.0) {
+                        if let Ok(dir) = std::env::var("FUZZ_KEEP") {
+                            let file = Path::new(name).file_name().unwrap().display();
+                            std::fs::write(format!("{dir}/{seed}-{i}-{file}"), &b).unwrap();
+                        }
+                        all.1.push(format!("{name} seed {seed} round {i}: sound for both, but {e}"));
+                    }
+                    "no harm for both"
+                }
                 (true, true) => {
                     if let (Ok(o), true) = (&ours, rounds > 3) {
                         println!(

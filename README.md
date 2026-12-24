@@ -168,7 +168,8 @@ and none sound. It also reported 2,513 files that SQLite accepts, two thirds of 
 
 **3. Random databases.** Tables, indexes, constraints and data made up at random, sound and damaged. Also random SQL
 expressions, half of them broken: they must be accepted by both or by none, and have the same value in both. And R-Trees
-with changed bytes: in 48,000 of them, this program missed nothing that SQLite found.
+with changed bytes: in 120,000 of them, this program missed nothing that SQLite found. And whenever it called one sound,
+SQLite could really read all rows and delete them.
 
 **4. All combinations.** Chance rarely hits the one value that matters. So these tests leave nothing out within some
 limits: every value of each number in the page headers of a small database, of each byte at the start of a cell, and of
@@ -237,7 +238,13 @@ FUZZ_SEED=42 FUZZ_ROUNDS=20000 SCHEMA_ROUNDS=2000 EXPR_ROUNDS=500000 GRAMMAR_DEP
 - It also reports damage that SQLite only notices when it looks for something else than the rows of the table: pages of an
   index in the wrong order, and entries that equal the row only for the collation of the index, such as `ABC` for `abc`.
 - If one entry of an R-Tree is overwritten by a copy of another one in the same node, a row is lost, or many. SQLite only
-  counts the entries and overlooks that; this program does not. The tests let SQLite read the R-Tree to confirm it.
+  counts the entries and overlooks that. It also overlooks nodes of the wrong size, which it cannot read later. This
+  program reports both. The tests let SQLite read the R-Tree to confirm it.
+- The same goes for changed names and types in the schema, such as `T` for `t` in the column `tbl_name`. SQLite's check
+  does not mind. But when the table is dropped later, rows of the schema remain, and the database cannot be opened any
+  more. The tests let SQLite do it to confirm that.
+- A few definitions that SQLite reads, but would not accept again, are not errors for either program. `VACUUM` can fail with
+  them.
 - With several threads, which of two owners of the same page is named may change from run to run. The verdict does not.
 - SQLite skips the `CHECK` constraints if it opens the database read-only, as in `sqlite3 -readonly`. This program
   checks them.

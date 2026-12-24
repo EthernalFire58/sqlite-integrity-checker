@@ -2,7 +2,6 @@
 mod common;
 use common::*;
 use rusqlite::{Connection, params};
-use std::collections::BTreeSet;
 
 /// Trees of several levels, with all kinds of coordinates.
 fn tree(module: &str, dimensions: usize, extra: &str, rows: usize, seed: u64) -> Vec<u8> {
@@ -64,7 +63,7 @@ fn after(b: &[u8], sql: &str) -> Vec<u8> {
 fn sound_trees() {
     let all = kinds();
     let n = all.len();
-    assert_eq!(compare(&all), n);
+    assert_eq!(compare_trees(&all), n);
 }
 
 /// Every table of the tree with something missing, added or changed.
@@ -82,6 +81,11 @@ fn damaged_tables() {
         "UPDATE r_node SET data = zeroblob(4) WHERE nodeno = 2",
         "UPDATE r_node SET data = zeroblob(3) WHERE nodeno = 2",
         "UPDATE r_node SET data = NULL WHERE nodeno = 2",
+        "UPDATE r_node SET data = substr(data, 1, 959) WHERE nodeno = 2",
+        "UPDATE r_node SET data = CAST(data || x'00' AS BLOB) WHERE nodeno = 2",
+        "UPDATE r_node SET data = CAST(data || x'00' AS BLOB) WHERE nodeno = (SELECT max(nodeno) FROM r_node)",
+        "UPDATE r_node SET data = CAST(data || x'00' AS BLOB) WHERE nodeno = 1",
+        "UPDATE r_node SET data = CAST(data || zeroblob(1000) AS BLOB)",
         "UPDATE r_node SET data = x'000003e8' || substr(data, 5) WHERE nodeno = 2",
         "UPDATE r_node SET data = CAST(x'0000' || substr(data, 3) AS BLOB) WHERE nodeno = 1",
         "UPDATE r_node SET data = CAST(x'0001' || substr(data, 3) AS BLOB) WHERE nodeno = 1",
@@ -112,21 +116,25 @@ fn damaged_tables() {
     for (name, b) in kinds() {
         variants.extend(changes.iter().map(|c| (format!("{name}: {c}"), after(&b, c))));
     }
-    let sound = compare(&variants);
-    println!("{} variants, {sound} of them sound", variants.len());
+    let sound = compare_trees(&variants);
     assert!(sound > variants.len() / 10 && sound < variants.len() / 2);
 }
 
-/// Whether SQLite itself no longer finds some rows of the tree. If one cell is a copy of another one in the same
-/// node, its check overlooks that, as it only counts.
-fn rows_are_lost(b: &[u8]) -> bool {
-    let t = Temp::new("lost");
+/// Whether SQLite can use the tree: it finds every row once, and can delete them all. Its check overlooks some damage:
+/// a cell that is a copy of another one in the same node, as it only counts, and nodes of the wrong size.
+fn usable(b: &[u8]) -> bool {
+    let t = Temp::new("usable");
     std::fs::write(&t.0, b).unwrap();
     let c = Connection::open(&t.0).unwrap();
-    let ids = |sql: &str| -> BTreeSet<i64> {
-        c.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    let ids = |sql: &str| -> rusqlite::Result<Vec<i64>> {
+        let mut ids = c.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+        ids.sort_unstable();
+        Ok(ids)
     };
-    ids("SELECT id FROM r") != ids("SELECT rowid FROM r_rowid")
+    let rows = ids("SELECT rowid FROM r_rowid").unwrap();
+    ids("SELECT id FROM r").is_ok_and(|r| r == rows)
+        && c.execute("DELETE FROM r", []).is_ok_and(|n| n == rows.len())
+        && ids("SELECT rowid FROM r_rowid UNION ALL SELECT nodeno FROM r_parent").is_ok_and(|r| r.is_empty())
 }
 
 /// The same verdict as SQLite's, or a better one.
@@ -138,14 +146,15 @@ fn compare_trees(variants: &[(String, Vec<u8>)]) -> usize {
         let ours = sqlite_parcheck::check_file(&t.0).map(|o| (o.error_count == 0 && !o.incomplete, o.errors, o.notes));
         let ok = ours.as_ref().is_ok_and(|o| o.0);
         let theirs = sqlite_verdict(&t.0);
+        assert!(!ok || usable(b), "{what}: it cannot be used, but nothing was found");
         if ok != (theirs == Ok(vec![])) {
-            assert!(!ok && rows_are_lost(b), "{what}: SQLite: {theirs:?}, here: {ours:?}");
+            assert!(!ok && !usable(b), "{what}: SQLite: {theirs:?}, here: {ours:?}");
             assert!(ours.is_ok_and(|o| !o.1.is_empty()), "{what}");
             lost += 1;
         }
         sound += usize::from(ok);
     }
-    println!("{} variants, {sound} of them sound, {lost} with lost rows that SQLite overlooks", variants.len());
+    println!("{} variants, {sound} of them sound, {lost} with damage that SQLite overlooks", variants.len());
     sound
 }
 
@@ -163,7 +172,7 @@ fn lost_row() {
     assert_eq!(sqlite_verdict(&t.0), Ok(vec![]));
     let o = sqlite_parcheck::check_file(&t.0).unwrap();
     assert!(o.errors.iter().any(|e| e.ends_with(" is in node 1 more than once")), "{:?}", o.errors);
-    assert!(o.errors.len() == 2 && rows_are_lost(&after(&b, copy)) && !rows_are_lost(&b), "{:?}", o.errors);
+    assert!(o.errors.len() == 2 && !usable(&after(&b, copy)) && usable(&b), "{:?}", o.errors);
 }
 
 /// Changes bytes of the pages of the tree, mostly in the places that count.
@@ -203,7 +212,8 @@ fn damaged_pages() {
                 _ => cell + 8 + r.below(size - 8),
             };
             let Some(old) = data.get(at).copied() else { continue };
-            match r.below(6) {
+            match r.below(if i % 5 == 0 { 7 } else { 6 }) {
+                6 => data.resize(data.len() + r.below(3) - 1, 0),
                 0 => data[at] = r.bits() as u8,
                 1 => data[at] = old.wrapping_add(1),
                 2 => data[at] = old.wrapping_sub(1),
@@ -288,6 +298,25 @@ fn empty_nodes() {
     let sound = compare(&variants);
     // Every depth from 0 to 3, with as many levels or fewer.
     assert_eq!(sound, 4 + 3 + 2 + 1);
+}
+
+/// SQLite cannot read a node whose number is not positive. Its check notices that only for the first leaf, and only if
+/// the program asked for extended error codes, as this one does and the shell of SQLite does not.
+#[test]
+fn node_numbers() {
+    let b = tree("rtree", 2, "", 0, 1);
+    let ends = [1f32, 2.0, 1.0, 2.0].map(|x| format!("{:08x}", x.to_bits())).concat();
+    for no in [i64::MIN, -5, 0, 2, i64::MAX] {
+        let sql = format!(
+            "INSERT OR REPLACE INTO r_node VALUES (1, CAST(x'00010001{no:016x}{ends}' || zeroblob(932) AS BLOB)),
+               ({no}, CAST(x'00000001{:016x}{ends}' || zeroblob(932) AS BLOB));
+             INSERT INTO r_parent VALUES ({no}, 1); INSERT INTO r_rowid VALUES (7, {no});",
+            7
+        );
+        let b = after(&b, &sql);
+        assert_eq!(usable(&b), no > 0, "{no}");
+        assert_eq!(compare_trees(&[(format!("{no}"), b)]), usize::from(no > 0));
+    }
 }
 
 /// For SQLite, a text can be a number here. That is not looked at, but it is no error.

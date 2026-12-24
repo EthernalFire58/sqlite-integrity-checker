@@ -236,6 +236,59 @@ fn references() {
     assert!(sound > 100 && sound < variants.len() - 100);
 }
 
+/// Texts in the schema that differ from what SQLite writes, by as little as one bit. Its check overlooks many of them, so
+/// what it does with the database later decides.
+#[test]
+fn exact_texts_of_the_schema() {
+    let base = "CREATE TABLE t(a UNIQUE, b); CREATE INDEX i ON T(b); CREATE VIEW v AS SELECT a FROM t; CREATE TABLE z(a);
+                CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END; CREATE TRIGGER h AFTER INSERT ON T BEGIN SELECT 1; END;
+                CREATE TABLE w(k PRIMARY KEY, b) WITHOUT ROWID; INSERT INTO t VALUES (1, 2), (3, 4); INSERT INTO w VALUES (1, 2);
+                CREATE VIRTUAL TABLE r USING rtree(id, a, b); INSERT INTO r VALUES (1, 2, 3);";
+    let names = ["t", "sqlite_autoindex_t_1", "i", "v", "g", "h", "w", "r", "r_node"];
+    let values = [
+        "@",
+        "upper(@)",
+        "CAST(@ AS BLOB)",
+        "@ || char(0)",
+        "@ || char(0) || 'x'",
+        "'z'",
+        "'Z'",
+        "NULL",
+        "substr(@, 2)",
+    ];
+    let (mut same, mut stricter, mut wrong) = (0, 0, vec![]);
+    for enc in ["UTF-8", "UTF-16le"] {
+        for name in names {
+            for col in ["type", "name", "tbl_name"] {
+                for v in values {
+                    let change =
+                        format!("UPDATE sqlite_schema SET {col} = {} WHERE name = '{name}'", v.replace('@', col));
+                    let what = format!("{enc}: {change}");
+                    let t = Temp::new("exact");
+                    std::fs::write(&t.0, file(&format!("PRAGMA encoding = '{enc}'; {base} {change}"))).unwrap();
+                    let ours = sqlite_parcheck::check_file(&t.0).unwrap();
+                    let theirs = sqlite_verdict(&t.0);
+                    if ours.error_count == 0 && !ours.incomplete {
+                        assert_eq!(theirs, Ok(vec![]), "{what}");
+                        assert!(survives(&t.0), "{what}: SQLite breaks it later, but nothing was found");
+                        same += 1;
+                    } else if theirs == Ok(vec![]) && ours.error_count > 0 {
+                        // These never come from SQLite, and with some of them, it goes wrong in UTF-16 only.
+                        let known = name.starts_with("sqlite_autoindex") && col == "name" && v.starts_with(['@', 'C']);
+                        if !known && survives(&t.0) {
+                            wrong.push(format!("{what}: only here: {:?}", ours.errors));
+                        }
+                        stricter += 1;
+                    }
+                }
+            }
+        }
+    }
+    println!("{same} sound, {stricter} with damage that SQLite overlooks");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(same > 50 && stricter > 100);
+}
+
 /// Every kind of value in each column of the schema, for each kind of object.
 #[test]
 fn rows_of_the_schema() {
@@ -605,7 +658,9 @@ fn types_in_the_schema() {
             }
         }
     }
-    let sound = compare(&variants);
+    // The name of an automatic index as a blob does no harm in UTF-8, but in UTF-16.
+    let index = ["sqlite_autoindex_t_1: schema entry does not match its definition".to_string()];
+    let sound = compare_except(&variants, |errors| errors == index);
     println!("{} variants, {sound} of them sound", variants.len());
     assert!(sound > 100, "{sound}");
 }

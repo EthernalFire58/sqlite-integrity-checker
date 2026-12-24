@@ -596,6 +596,8 @@ struct Object {
     table: String,
     root: i64,
     sql: Option<String>,
+    /// The type, name and table as they are stored, if they are text without NUL characters.
+    stored: [Option<String>; 3],
 }
 
 struct SchemaVisit<'a>(&'a Report, Encoding);
@@ -642,7 +644,11 @@ impl Visit for SchemaVisit<'_> {
         match (kind, name, table) {
             (Some(mut kind), Some(name), Some(table)) => {
                 kind.make_ascii_lowercase();
-                acc.push(Object { rowid, kind, name, table, root, sql })
+                let stored = [0, 1, 2].map(|i| match rec.get(i)? {
+                    Val::Text(t) => Some(self.1.decode(t)).filter(|t| !t.contains(&0)).map(|t| schema_text(&t)),
+                    _ => None,
+                });
+                acc.push(Object { rowid, kind, name, table, root, sql, stored })
             }
             _ => self.0.error(|| format!("sqlite_schema: malformed row {rowid}")),
         }
@@ -843,9 +849,20 @@ impl Checker<'_> {
         r
     }
 
-    /// The definition must create exactly what its schema row describes.
+    /// The definition must create exactly what its schema row describes. SQLite's check ignores much of this, such as
+    /// the case. But it looks for exactly these texts when it drops something, or in `VACUUM`. If it does not find
+    /// them, the row remains, and the database cannot be opened any more.
     fn same(&self, o: &Object, name: &str, table: &str) {
-        if !(o.name.eq_ignore_ascii_case(name) && o.table.eq_ignore_ascii_case(table)) {
+        let [kind, own, of] = o.stored.each_ref().map(|s| s.as_deref().unwrap_or("\0"));
+        let named = match o.kind.as_str() {
+            // It finds these by the other name.
+            "table" | "view" => o.name.eq_ignore_ascii_case(name),
+            "index" if o.sql.is_none() => own.eq_ignore_ascii_case(name),
+            _ => own == name,
+        };
+        // For a trigger, it stores the name of the table as it was typed.
+        let placed = if o.kind == "trigger" { of.eq_ignore_ascii_case(table) } else { of == table };
+        if !(kind == o.kind && named && placed) {
             self.report.error(|| format!("{}: schema entry does not match its definition", o.name));
         }
     }
@@ -881,7 +898,10 @@ impl Checker<'_> {
             };
             match def {
                 Some(def) => {
-                    self.same(i, &def.name, &def.table);
+                    self.same(i, &def.name, &table.name);
+                    if !def.table.eq_ignore_ascii_case(&table.name) {
+                        self.report.error(|| format!("{}: it belongs to {}, not to {}", i.name, def.table, table.name));
+                    }
                     plans.extend(self.root(i).map(|r| Plan::new(&i.name, r, &table, def, i.sql.is_none())));
                 }
                 None => {

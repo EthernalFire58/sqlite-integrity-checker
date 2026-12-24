@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 use rayon::prelude::*;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -164,6 +164,122 @@ pub fn sqlite_verdict(p: &Path) -> Result<Vec<String>, String> {
         Ok(v) => Ok(v),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// What goes wrong when SQLite really uses a database: it reads every row, compares every index with its table, and
+/// writes everything anew. Its check could overlook something that it stumbles over later. Definitions that it reads but
+/// would not accept again, and files that must not be written, are not damage.
+pub fn trouble(p: &Path) -> Result<(), String> {
+    let c = Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| e.to_string())?;
+    let run = |sql: &str| -> Result<usize, (Option<ErrorCode>, String)> {
+        let go = || -> rusqlite::Result<usize> {
+            let mut s = c.prepare(sql)?;
+            let n = s.column_count();
+            let mut rows = s.query([])?;
+            let mut count = 0;
+            while let Some(r) = rows.next()? {
+                (0..n).try_for_each(|i| r.get_ref(i).map(|_| ()))?;
+                count += 1;
+            }
+            Ok(count)
+        };
+        go().map_err(|e| (e.sqlite_error_code(), format!("{sql}: {e}")))
+    };
+    let write = |sql: &str| match run(sql) {
+        Err((Some(ErrorCode::Unknown | ErrorCode::ReadOnly), _)) => Ok(0),
+        r => r,
+    };
+    // Without names that are not UTF-8, which cannot be used here.
+    let mut list = c
+        .prepare("SELECT type, name, tbl_name, sql LIKE '%where%' FROM sqlite_schema WHERE type IN ('table', 'index')")
+        .map_err(|e| e.to_string())?;
+    let list: Vec<(String, String, String, Option<bool>)> = list
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .map_err(|e| e.to_string())?
+        .filter(|r| {
+            !matches!(
+                r,
+                Err(rusqlite::Error::Utf8Error(..)
+                    | rusqlite::Error::FromSqlConversionFailure(..)
+                    | rusqlite::Error::InvalidColumnType(..))
+            )
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    for (kind, name, table, partial) in &list {
+        let table = quote(table);
+        let rows = run(&format!("SELECT * FROM {table} NOT INDEXED")).map_err(|e| e.1)?;
+        if kind == "index" && *partial != Some(true) {
+            let n = run(&format!("SELECT 1 FROM {table} INDEXED BY {}", quote(name))).map_err(|e| e.1)?;
+            if n != rows {
+                return Err(format!("{name}: {n} entries for {rows} rows"));
+            }
+        }
+    }
+    write("REINDEX").map_err(|e| e.1)?;
+    write("VACUUM").map_err(|e| e.1)?;
+    match run("PRAGMA integrity_check").map_err(|e| e.1)? {
+        1 => Ok(()),
+        n => Err(format!("{n} errors after VACUUM")),
+    }
+}
+
+/// Whether SQLite can do VACUUM without losing a table, rename the tables, and drop everything one by one, or only the
+/// tables and views.
+/// Its check overlooks changed types and names in the schema, but then rows remain that belong to nothing, and it cannot
+/// open the database any more.
+pub fn survives(original: &Path) -> bool {
+    let tables = "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type <> 'shadow' \
+                  AND name NOT LIKE 'sqlite~_%' ESCAPE '~' ORDER BY name";
+    let drops = [
+        (
+            "INDEX",
+            "SELECT i.name FROM pragma_table_list t, pragma_index_list(t.name) i WHERE t.schema = 'main' AND i.origin = 'c'",
+        ),
+        ("TRIGGER", "SELECT CAST(name AS TEXT) FROM sqlite_schema WHERE CAST(type AS TEXT) LIKE 'trigger%'"),
+        ("VIEW", "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'view'"),
+        ("TABLE", tables),
+    ];
+    let attempt = |other: &str, drops: &[(&str, &str)]| -> rusqlite::Result<bool> {
+        let t = Temp::new("survives");
+        std::fs::copy(original, &t.0).unwrap();
+        let list = |sql: &str| -> rusqlite::Result<Vec<String>> {
+            Connection::open(&t.0)?.prepare(sql)?.query_map([], |r| r.get(0))?.collect()
+        };
+        let run = |sql: &str| Connection::open(&t.0)?.execute_batch(&format!("PRAGMA foreign_keys = 0; {sql}"));
+        if other == "RENAME" {
+            for name in list(&tables.replace("type <> 'shadow'", "type = 'table'"))? {
+                let name = name.replace('"', "\"\"");
+                run(&format!("ALTER TABLE \"{name}\" RENAME TO \"new {name}\""))?;
+            }
+            return Ok(list("PRAGMA integrity_check")? == ["ok"]);
+        }
+        if other == "VACUUM" {
+            let before = list(tables)?;
+            run("VACUUM")?;
+            return Ok(list(tables)? == before && list("PRAGMA integrity_check")? == ["ok"]);
+        }
+        for (kind, sql) in drops {
+            for name in list(sql)? {
+                run(&format!("DROP {kind} \"{}\"", name.replace('"', "\"\"")))?;
+            }
+            if list("PRAGMA integrity_check")? != ["ok"] || !list(sql)?.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(list("SELECT 'x' FROM sqlite_schema WHERE CAST(name AS TEXT) NOT LIKE 'sqlite~_%' ESCAPE '~'")?.is_empty())
+    };
+    [("VACUUM", &drops[..0]), ("RENAME", &drops[..0]), ("", &drops), ("", &drops[2..])]
+        .iter()
+        .all(|(other, d)| attempt(other, d).unwrap_or(false))
+}
+
+/// Whether these errors are only about the texts of the schema, and SQLite, which does not see them, really fails later.
+pub fn broken_later(p: &Path, errors: &[String]) -> bool {
+    !errors.is_empty()
+        && errors.iter().all(|e| e.ends_with("schema entry does not match its definition"))
+        && !survives(p)
 }
 
 pub fn schemas() -> Vec<(&'static str, &'static str)> {
@@ -339,7 +455,7 @@ pub fn compare_except(variants: &[(String, Vec<u8>)], allowed: impl Fn(&[String]
             let ours = sqlite_parcheck::check_file(&t.0).map(|o| (o.error_count == 0 && !o.incomplete, o.errors));
             let theirs = sqlite_verdict(&t.0);
             let ok = ours.as_ref().is_ok_and(|o| o.0);
-            let stricter = ours.as_ref().is_ok_and(|o| !o.0 && allowed(&o.1));
+            let stricter = ours.as_ref().is_ok_and(|o| !o.0 && (allowed(&o.1) || broken_later(&t.0, &o.1)));
             let different = ok != (theirs == Ok(vec![])) && !stricter;
             (ok, different.then(|| format!("{what}: SQLite: {theirs:?}, here: {ours:?}")))
         })

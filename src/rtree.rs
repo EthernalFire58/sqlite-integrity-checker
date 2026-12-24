@@ -133,6 +133,7 @@ enum Page {
     Leaf {
         /// The least box around all cells.
         around: Box<[(f64, f64)]>,
+        size: usize,
         cells: Sum,
     },
     /// Not a blob.
@@ -151,7 +152,7 @@ fn leaf(s: Shape, no: i64, data: &[u8]) -> Option<Page> {
             *a = (a.0.min(d.0), a.1.max(d.1));
         }
     }
-    Some(Page::Leaf { around: around.into(), cells })
+    Some(Page::Leaf { around: around.into(), size: data.len(), cells })
 }
 
 struct Pages<'a> {
@@ -254,6 +255,8 @@ struct Tree<'a> {
     parents: HashMap<i64, i64>,
     leaves: HashSet<i64>,
     seen: HashSet<i64>,
+    /// How many bytes the root has.
+    size: usize,
     /// The number of cells above the leaves, and all cells in them.
     above: usize,
     rows: Sum,
@@ -268,15 +271,30 @@ impl Tree<'_> {
         self.report.suspicious(format!("{}: {}{} has a value of the wrong type", self.name, self.name, PARTS[table]));
     }
 
+    fn same_size(&self, no: i64, size: usize) {
+        if size != self.size {
+            self.error(|| format!("node {no} has {size} bytes, but the root has {}", self.size));
+        }
+    }
+
     /// Checks what is below a page. `depth` counts from the leaves.
     fn page(&mut self, no: i64, depth: usize, parent: Option<&[(f64, f64)]>) {
         if !self.seen.insert(no) {
             return self.error(|| format!("node {no} is used more than once"));
         }
+        // SQLite's check overlooks this and the size, but then it cannot read the node.
+        if no < 1 {
+            self.error(|| format!("node {no} has an invalid number"));
+        }
+        if let Some(Page::Leaf { size, .. }) = self.pages.get(&no) {
+            self.same_size(no, *size);
+        } else if let Some(Page::Whole(p)) = self.pages.get(&no) {
+            self.same_size(no, p.len());
+        }
         let page = match self.pages.remove(&no) {
             None => return self.error(|| format!("node {no} is missing")),
             Some(Page::Odd) => return self.odd(0),
-            Some(Page::Leaf { around, cells }) if depth == 0 => {
+            Some(Page::Leaf { around, cells, .. }) if depth == 0 => {
                 if parent.is_some_and(|p| around.iter().zip(p).any(|(a, p)| outside(*a, *p))) {
                     self.error(|| format!("a cell of node {no} is outside of the box around the node"));
                 }
@@ -345,6 +363,7 @@ pub fn check(db: &Db, report: &Report, name: &str, shape: Shape, roots: [u32; 3]
         parents: of_parents.kept.into_iter().collect(),
         leaves: HashSet::new(),
         seen: HashSet::new(),
+        size: 0,
         above: 0,
         rows: Sum::default(),
     };
@@ -355,7 +374,10 @@ pub fn check(db: &Db, report: &Report, name: &str, shape: Shape, roots: [u32; 3]
         t.odd(2);
     }
     let depth = match t.pages.get(&ROOT) {
-        Some(Page::Whole(p)) if p.len() >= MIN_ROOT => usize::from(u16::from_be_bytes([p[0], p[1]])),
+        Some(Page::Whole(p)) if p.len() >= MIN_ROOT => {
+            t.size = p.len();
+            usize::from(u16::from_be_bytes([p[0], p[1]]))
+        }
         Some(Page::Odd) => return t.odd(0),
         _ => return t.error(|| "the root node is missing or too small".into()),
     };
