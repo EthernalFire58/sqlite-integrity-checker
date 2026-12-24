@@ -192,10 +192,10 @@ difference. This found several cases in which the versions do not agree, two of 
 and which are now reported as not verified.
 
 **6. Tests of the tests.** Would the tests notice if the program were wrong? [`tests/mutants.sh`](tests/mutants.sh) breaks
-the program in some 2,900 ways, one at a time, such as a `<` that becomes `<=`, and runs the tests each time. In the last
-complete run, 2,718 of the changes compiled. The tests noticed 2,490 of them, 45 more made the program run forever or far
-too long, and 183 went unnoticed. A few of the 183 were real gaps, such as JSON keys with escapes, and there are tests for
-them now. According to a review of the list, the others do not lead to a wrong verdict: they only change the speed or a
+the program in some 3,000 ways, one at a time, such as a `<` that becomes `<=`, and runs the tests each time. In the last
+complete run, 2,912 of the changes compiled. The tests noticed 2,669 of them, 45 more made the program run forever or far
+too long, and 198 went unnoticed. Two of the 198 concerned R-Trees with 39 levels, for which there is a test now.
+According to a review of the list, the others do not lead to a wrong verdict: they only change the speed or a
 message, move a limit by one, make the program more cautious, remove a check that is made elsewhere as well, or concern
 Windows and databases over 1 GiB, which other tests cover, or `--lock` on systems that do not have it. Closing such gaps has
 uncovered several mistakes in the program. The
