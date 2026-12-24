@@ -36,8 +36,8 @@ my.db: CORRUPT, 2 errors
 | Option | Meaning |
 |---|---|
 | `-q`, `--quiet` | print only problems; with `-a`, not the notes either |
-| `-a`, `--accept-notes` | exit with 0 even if something could not be checked, such as full-text search or an unknown function. This does not cover [what may be damage](#what-is-not-checked) |
-| `-l`, `--lock` | lock the database during the check, so that it cannot change (Linux and macOS) |
+| `-a`, `--accept-notes` | exit with 0 even if something could not be checked, such as full-text search or an unknown function. The notes say what; with `-q`, you will not see that, and damage in it goes unnoticed. This does not cover [what may be damage](#what-is-not-checked) |
+| `-l`, `--lock` | lock the database during the check, like a reader of SQLite (Linux and macOS); [one case](#use-lock) is not covered |
 | `-m N`, `--max-errors N` | errors to print per file (default: 100, at most 10,000) |
 | `-j N`, `--threads N` | number of threads (default: 4 per core, as some wait for the disk, up to 64, or 1 per core if that is more) |
 
@@ -55,12 +55,12 @@ In a script, for example to test backups:
 sqlite-parcheck --quiet backups/*.db || echo "a backup is damaged, or could not be checked"
 ```
 
-**Is another program using the database?** Then use `--lock`. It takes the same locks as a reader of SQLite, so other
+<a id="use-lock"></a>**Is another program using the database?** Then use `--lock`. It takes the same locks as a reader of SQLite, so other
 programs can go on reading, and with a write-ahead log (WAL mode) also writing. The log grows meanwhile, as nothing can
 be moved from it to the database. Without such a log, whoever wants to write has to wait until the check is over, or
 gets the message "database is locked". The check begins as soon as the lock is available, and gives up after 5 seconds.
-If nobody has the database open, but there is still a log, the log is not locked, as the next program must be able to
-recover it; a change is noticed then.
+There is one gap: if nobody has a database in WAL mode open when the check begins, a program that opens it meanwhile can
+change it. The check notices that, says that there is no verdict, and ends with exit status 2.
 
 Without `--lock`, changes are only noticed by the size, the time and the first bytes of the file, and the start of the
 log. The program says then that the result is not reliable. On some systems, two changes within a few milliseconds can
@@ -95,7 +95,8 @@ memory yet, the disk sets the pace.
 - That every index has exactly the entries that its table calls for, including partial indexes, indexes on expressions
   and generated columns
 - `UNIQUE`, `NOT NULL`, `CHECK` and `STRICT`
-- The definitions of all tables, indexes, views and triggers, with SQLite's exact grammar
+- The definitions of all tables, indexes, views and triggers, with SQLite's exact grammar. Whether the tables and columns
+  exist that a view or a trigger uses is not looked at, as in SQLite: that is no damage, but what `DROP TABLE` leaves behind.
 - R-Trees, which GeoPackage and other files with maps use as spatial indexes: all nodes, the boxes around them, and that
   no row is missing
 - `WITHOUT ROWID` tables, `NOCASE` and `RTRIM`, UTF-16, databases with a write-ahead log
@@ -149,9 +150,11 @@ collection of damaged databases that its developers keep from fuzzing. Then it c
 
 | SQLite | sqlite-parcheck | Databases |
 |---|---|---|
-| damaged | damaged | 15,866 |
-| damaged | could not be checked completely | 1,217 |
-| sound | sound | 13,333 |
+| damaged | damaged | 14,483 |
+| damaged | refused, for example as "not a SQLite database" | 1,387 |
+| damaged | could not be checked completely | 1,213 |
+| sound | sound | 13,327 |
+| sound, but SQLite itself fails with it later | damaged | 6 |
 | sound | could not be checked completely | 86 |
 | sound | virtual tables not checked | 4,113 |
 | sound | an unused page, which SQLite's tests had set aside for locks | 37 |
@@ -169,7 +172,7 @@ and none sound. It also reported 2,513 files that SQLite accepts, two thirds of 
 **3. Random databases.** Tables, indexes, constraints and data made up at random, sound and damaged. Also random SQL
 expressions, half of them broken: they must be accepted by both or by none, and have the same value in both. And R-Trees
 with changed bytes: in 120,000 of them, this program missed nothing that SQLite found. And whenever it called one sound,
-SQLite could really read all rows and delete them.
+SQLite could really read all rows, find them by their coordinates, and delete them.
 
 **4. All combinations.** Chance rarely hits the one value that matters. So these tests leave nothing out within some
 limits: every value of each number in the page headers of a small database, of each byte at the start of a cell, and of
@@ -210,6 +213,13 @@ hardly ever write. One of them, a false alarm for common databases, was new: a c
 serious of the others called a database sound at which SQLite stops with an error, because of a generated column with
 broken JSON. All of these are fixed, and tests of their kind belong to the ones above now.
 
+Before version 0.3.1, another agent acted as a referee: it was to check the claims made here, and the tests. It repeated
+the table above and got the same numbers, but 1,387 files that were counted as damaged had only been refused; they have a
+row of their own now. In more than 100,000 files, it found none that SQLite's check calls damaged and this program sound.
+But it found five kinds of damage that both overlooked, and a file of 1.5 MB that made this program run out of memory. It
+also planted 20 faults in the program, of which the tests noticed only 17. All of this is fixed, and the tests notice the
+other three, too.
+
 These tests have found many mistakes while this program was written, and all that were found are fixed. No test can prove
 that none are left. If you find a database where SQLite and this program disagree, please
 [open an issue](https://github.com/EthernalFire58/sqlite-integrity-checker/issues).
@@ -239,10 +249,13 @@ FUZZ_SEED=42 FUZZ_ROUNDS=20000 SCHEMA_ROUNDS=2000 EXPR_ROUNDS=500000 GRAMMAR_DEP
   index in the wrong order, and entries that equal the row only for the collation of the index, such as `ABC` for `abc`.
 - If one entry of an R-Tree is overwritten by a copy of another one in the same node, a row is lost, or many. SQLite only
   counts the entries and overlooks that. It also overlooks nodes of the wrong size, which it cannot read later. This
-  program reports both. The tests let SQLite read the R-Tree to confirm it.
+  program reports both, and coordinates that are not a number, with which searches miss rows. The tests let SQLite use the
+  R-Tree to confirm it.
 - The same goes for changed names and types in the schema, such as `T` for `t` in the column `tbl_name`. SQLite's check
   does not mind. But when the table is dropped later, rows of the schema remain, and the database cannot be opened any
-  more. The tests let SQLite do it to confirm that.
+  more. If a definition does not begin with `CREATE` in capital letters, `VACUUM` leaves out the table, with all rows and
+  without a word. And without a proper table `sqlite_sequence`, nothing can be added to a table with `AUTOINCREMENT`. The
+  tests let SQLite do all of this to confirm it.
 - A few definitions that SQLite reads, but would not accept again, are not errors for either program. `VACUUM` can fail with
   them.
 - With several threads, which of two owners of the same page is named may change from run to run. The verdict does not.

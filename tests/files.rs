@@ -253,6 +253,35 @@ fn several_commits() {
     assert!(rows[1] > 1 && rows[3] > 1 && errors > 1);
 }
 
+/// However long the log is, only a commit makes its pages count.
+#[test]
+fn long_transaction() {
+    let page = 512;
+    let (old, new) = versions(page);
+    let one = log_of(&new, page, false);
+    let mut long = one[..32].to_vec();
+    while long.len() < 2600 * (24 + page) {
+        long.extend(&one[32..]);
+        let last = long.len() - (24 + page);
+        put(&mut long, last + 4, 0);
+    }
+    let frames = (long.len() - 32) / (24 + page);
+    let mut logs = vec![];
+    for commit in [None, Some(frames - 1), Some(frames / 2)] {
+        let mut l = long.clone();
+        if let Some(c) = commit {
+            put(&mut l, 32 + c * (24 + page) + 4, (new.len() / page) as u32);
+        }
+        seal(&mut l, page, false);
+        for n in [1, 999, 1000, 1001, 1024, 2047, frames / 2, frames / 2 + 1, frames - 1, frames] {
+            logs.push((format!("{n} of {frames} frames, commit {commit:?}"), l[..32 + n * (24 + page)].to_vec()));
+        }
+    }
+    let (rows, errors) = agree(&old, &logs);
+    // With the commit in the middle, four of them are long enough, and with the one at the end, only the whole log.
+    assert_eq!((rows[1], rows[3], errors), (25, 5, 0));
+}
+
 /// SQLite takes an empty file for an empty database and deletes the log, with all that is in it.
 #[test]
 fn log_of_an_empty_file() {

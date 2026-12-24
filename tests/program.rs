@@ -395,6 +395,42 @@ fn limited_memory() {
     assert!(refused > 5 && fewer > refused / 2, "{refused} {fewer}");
 }
 
+/// Columns that double a text again and again: no small file may take all memory.
+#[cfg(target_os = "linux")]
+#[test]
+fn doubled_texts() {
+    let doubled = |times: usize, length: usize| {
+        let columns: Vec<_> = (0..times)
+            .map(|i| format!("g{i} AS ({0} || {0})", if i == 0 { "a".into() } else { format!("g{}", i - 1) }))
+            .collect();
+        // The last one has 2^times times the length.
+        let sql = format!("CREATE TABLE t(a, {}, CHECK (length(g{}) = 7))", columns.join(", "), times - 1);
+        database(
+            "doubled",
+            &format!(
+                "CREATE TABLE t(a); INSERT INTO t VALUES (printf('%.*c', {length}, 'x'));
+                 PRAGMA writable_schema = 1; UPDATE sqlite_schema SET sql = '{sql}';"
+            ),
+        )
+    };
+    // As long as the text is short, the verdict is that of SQLite.
+    for length in [3, 100] {
+        let t = doubled(10, length);
+        assert_eq!(sqlite_verdict(&t.0).unwrap(), ["CHECK constraint failed in t"]);
+        let (code, out, _) = run(&[t.0.to_str().unwrap()]);
+        assert!(code == 1 && out.contains("CHECK constraint"), "{out}");
+    }
+    let t = doubled(11, 1_500_000);
+    assert!(sqlite_verdict(&t.0).unwrap_err().contains("too big"));
+    let o = Command::new("sh")
+        .args(["-c", "ulimit -v 2000000; exec \"$@\"", "sh", env!("CARGO_BIN_EXE_sqlite-parcheck"), "-j2"])
+        .arg(&t.0)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.code() == Some(2) && out.contains("some CHECK constraints were not verified"), "{o:?}");
+}
+
 /// The same goes for names of files.
 #[cfg(unix)]
 #[test]

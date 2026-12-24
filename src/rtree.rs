@@ -122,7 +122,6 @@ impl Shape {
     }
 }
 
-/// Comparisons with what is no number are never true, as in SQLite.
 fn outside(inner: (f64, f64), outer: (f64, f64)) -> bool {
     inner.0 < outer.0 || inner.1 > outer.1
 }
@@ -146,7 +145,7 @@ fn leaf(s: Shape, no: i64, data: &[u8]) -> Option<Page> {
     for c in s.cells(data).ok()? {
         cells.add(pair(c.id, no));
         for (a, d) in around.iter_mut().zip(s.ends(&c)) {
-            if d.0 > d.1 {
+            if d.0 > d.1 || d.0.is_nan() || d.1.is_nan() {
                 return None;
             }
             *a = (a.0.min(d.0), a.1.max(d.1));
@@ -318,6 +317,10 @@ impl Tree<'_> {
         }
         for (i, c) in cells.enumerate() {
             let ends: Vec<_> = self.shape.ends(&c).collect();
+            // SQLite never stores this. Its check does not mind, but a search then overlooks rows.
+            if ends.iter().any(|d| d.0.is_nan() || d.1.is_nan()) {
+                self.error(|| format!("cell {i} of node {no} has a coordinate that is not a number"));
+            }
             if ends.iter().any(|d| d.0 > d.1) {
                 self.error(|| format!("cell {i} of node {no} begins behind its end"));
             }

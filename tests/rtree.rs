@@ -100,6 +100,10 @@ fn damaged_tables() {
         "INSERT INTO r_parent VALUES (99999, 1)",
         "UPDATE r_parent SET parentnode = parentnode + 1 WHERE nodeno = (SELECT max(nodeno) FROM r_parent)",
         "UPDATE r_parent SET parentnode = NULL",
+        // Below the root, where the wrong parent is one of its other children.
+        "UPDATE r_parent SET parentnode = (SELECT max(parentnode) FROM r_parent)
+         WHERE nodeno = (SELECT min(nodeno) FROM r_parent WHERE parentnode = 1)",
+        "UPDATE r_parent SET parentnode = 1 WHERE nodeno = (SELECT max(nodeno) FROM r_parent WHERE parentnode > 1)",
         "UPDATE r_parent SET nodeno = nodeno + 1000",
         "DELETE FROM r_rowid WHERE rowid = (SELECT max(rowid) FROM r_rowid)",
         "INSERT INTO r_rowid(rowid, nodeno) VALUES (77777, 1)",
@@ -132,7 +136,21 @@ fn usable(b: &[u8]) -> bool {
         Ok(ids)
     };
     let rows = ids("SELECT rowid FROM r_rowid").unwrap();
-    ids("SELECT id FROM r").is_ok_and(|r| r == rows)
+    // Every coordinate is a number, and a search with the tree finds the same rows as one without it.
+    let names: Vec<String> = c
+        .prepare("SELECT name FROM pragma_table_info('r') WHERE name GLOB 'c[0-9]*'")
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+        .unwrap();
+    assert!(!names.is_empty());
+    let searches = names.iter().all(|n| {
+        ids(&format!("SELECT id FROM r WHERE {n} IS NULL")).is_ok_and(|r| r.is_empty())
+            && [">= -1e300", "<= 1e300", ">= 9", "<= 9", "> 500", "< -500"].iter().all(|limit| {
+                let with = ids(&format!("SELECT id FROM r WHERE {n} {limit}"));
+                with.is_ok_and(|w| ids(&format!("SELECT id FROM r WHERE +{n} {limit}")).is_ok_and(|r| r == w))
+            })
+    });
+    searches
+        && ids("SELECT id FROM r").is_ok_and(|r| r == rows)
         && c.execute("DELETE FROM r", []).is_ok_and(|n| n == rows.len())
         && ids("SELECT rowid FROM r_rowid UNION ALL SELECT nodeno FROM r_parent").is_ok_and(|r| r.is_empty())
 }
@@ -156,6 +174,129 @@ fn compare_trees(variants: &[(String, Vec<u8>)]) -> usize {
     }
     println!("{} variants, {sound} of them sound, {lost} with damage that SQLite overlooks", variants.len());
     sound
+}
+
+/// Each level has its own entries that say where a node belongs.
+#[test]
+fn wrong_parents_on_every_level() {
+    let b = tree("rtree", 2, "", 3000, 4);
+    let t = Temp::new("levels");
+    std::fs::write(&t.0, &b).unwrap();
+    let c = Connection::open(&t.0).unwrap();
+    let all =
+        "WITH l(no, level) AS (SELECT 1, 0 UNION ALL SELECT nodeno, level + 1 FROM r_parent, l WHERE parentnode = no)
+               SELECT min(no), max(no), level FROM l WHERE level > 0 GROUP BY level";
+    let ends: Vec<(i64, i64, i64)> =
+        c.prepare(all).and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()).unwrap();
+    assert!(ends.len() > 1, "{ends:?}");
+    let mut variants = vec![];
+    for (first, last, level) in &ends {
+        for no in [first, last] {
+            for parent in ["1", "parentnode + 1", "nodeno", "0", "(SELECT max(nodeno) FROM r_node)"] {
+                let sql =
+                    format!("UPDATE r_parent SET parentnode = {parent} WHERE nodeno = {no} AND parentnode <> {parent}");
+                let changed = after(&b, &sql);
+                if changed[1024..] != b[1024..] {
+                    variants.push((format!("level {level}: {sql}"), changed));
+                }
+            }
+        }
+    }
+    assert!(variants.len() > 15 && compare_trees(&variants) == 0);
+}
+
+/// Numbers that a 32-bit float cannot hold, and limits that are off by one.
+#[test]
+fn large_integers() {
+    let t = Temp::new("large");
+    let c = Connection::open(&t.0).unwrap();
+    c.execute_batch(
+        "PRAGMA page_size = 1024; CREATE VIRTUAL TABLE r USING rtree_i32(id, c0, c1);
+         WITH n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+         INSERT INTO r SELECT i, v, v + i % 2 FROM (SELECT i, (1 << 30) * (i % 3 - 1) + i % 51 AS v FROM n);",
+    )
+    .unwrap();
+    let nodes: Vec<(i64, Vec<u8>)> = c
+        .prepare("SELECT nodeno, data FROM r_node")
+        .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+        .unwrap();
+    drop(c);
+    let b = std::fs::read(&t.0).unwrap();
+    let mut variants = vec![("unchanged".to_string(), b.clone())];
+    for (no, data) in &nodes {
+        let cells = usize::from(data[3]);
+        assert!(data[2] == 0 && cells > 1);
+        for cell in if *no == 1 { 0..cells } else { 0..4 } {
+            for (at, change) in [(8, 1), (8, -1), (12, 1), (12, -1)] {
+                let at = 4 + 16 * cell + at;
+                let mut data = data.clone();
+                let v = i32::from_be_bytes(data[at..at + 4].try_into().unwrap()).wrapping_add(change);
+                data[at..at + 4].copy_from_slice(&v.to_be_bytes());
+                let t = Temp::new("off-by-one");
+                std::fs::write(&t.0, &b).unwrap();
+                let c = Connection::open(&t.0).unwrap();
+                c.execute("UPDATE r_node SET data = ? WHERE nodeno = ?", params![data, no]).unwrap();
+                drop(c);
+                variants.push((format!("node {no}, byte {at}: {change}"), std::fs::read(&t.0).unwrap()));
+            }
+        }
+    }
+    let sound = compare_trees(&variants);
+    assert!(sound > variants.len() / 10 && sound < variants.len() * 9 / 10);
+}
+
+/// SQLite's check calls coordinates that are not a number sound, but its searches miss rows then.
+#[test]
+fn no_numbers() {
+    let b = tree("rtree", 2, "", 150, 3);
+    let mut variants = vec![];
+    for no in [1, 2] {
+        for coordinate in 0..4 {
+            for nan in ["7fc00000", "7f800001", "ffc00000", "ffffffff"] {
+                let at = 4 + 24 * 2 + 8 + 4 * coordinate;
+                let sql = format!(
+                    "UPDATE r_node SET data = CAST(substr(data, 1, {at}) || x'{nan}' || substr(data, {at} + 5) AS BLOB)
+                     WHERE nodeno = {no}"
+                );
+                let changed = after(&b, &sql);
+                let t = Temp::new("nan");
+                std::fs::write(&t.0, &changed).unwrap();
+                // If this changes, SQLite has improved.
+                assert_eq!(sqlite_verdict(&t.0), Ok(vec![]), "{sql}");
+                let o = sqlite_parcheck::check_file(&t.0).unwrap();
+                let end = format!("cell 2 of node {no} has a coordinate that is not a number");
+                assert!(o.error_count == 1 && o.errors[0].ends_with(&end), "{:?}", o.errors);
+                variants.push((sql, changed));
+            }
+        }
+    }
+    assert_eq!(compare_trees(&variants), 0);
+}
+
+/// Damage in one tree is found, whichever of several it is.
+#[test]
+fn several_trees() {
+    let b = after(
+        &tree("rtree", 1, "", 30, 5),
+        "CREATE VIRTUAL TABLE a USING rtree(id, x, y); INSERT INTO a SELECT * FROM r;
+         CREATE VIRTUAL TABLE z USING rtree_i32(id, x, y); INSERT INTO z SELECT id, 1, 2 FROM r;",
+    );
+    assert_eq!(compare_trees(&[("unchanged".into(), b.clone())]), 1);
+    for name in ["a", "r", "z"] {
+        let t = Temp::new("several");
+        std::fs::write(
+            &t.0,
+            after(&b, &format!("DELETE FROM {name}_rowid WHERE rowid = (SELECT max(rowid) FROM {name}_rowid)")),
+        )
+        .unwrap();
+        let theirs = sqlite_verdict(&t.0).unwrap();
+        assert!(
+            !theirs.is_empty() && theirs.iter().all(|e| e.starts_with(&format!("In RTree main.{name}:"))),
+            "{theirs:?}"
+        );
+        let o = sqlite_parcheck::check_file(&t.0).unwrap();
+        assert!(o.error_count > 0 && o.errors.iter().all(|e| e.starts_with(&format!("{name}: "))), "{:?}", o.errors);
+    }
 }
 
 #[test]

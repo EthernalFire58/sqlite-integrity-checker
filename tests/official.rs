@@ -25,7 +25,7 @@ fn compare(name: &str, path: &Path, bytes: &[u8]) -> Result<&'static str, String
     let theirs = sqlite_verdict(path);
     let sound = theirs == Ok(vec![]);
     match ours {
-        Err(_) if !sound => Ok("damaged for both"),
+        Err(_) if !sound => Ok("damaged, here: could not be checked at all"),
         Ok(o) if !sound && o.error_count > 0 => Ok("damaged for both"),
         Ok(o) if !sound && o.incomplete => Ok("damaged, here: could not be checked completely"),
         Ok(o) if sound && o.error_count == 0 && !o.incomplete => match trouble(path) {
@@ -36,7 +36,7 @@ fn compare(name: &str, path: &Path, bytes: &[u8]) -> Result<&'static str, String
             Ok("sound, here: virtual tables not checked")
         }
         Ok(o) if sound && o.error_count == 0 => Ok("sound, here: could not be checked completely"),
-        Ok(o) if sound && broken_later(path, &o.errors) => Ok("sound, but it breaks when something is dropped"),
+        Ok(o) if sound && broken_later(path, &o.errors) => Ok("sound, but it breaks later"),
         Ok(o) if sound && moved_lock_page(bytes, &o.errors) => Ok("sound, but with a lock page elsewhere"),
         o => Err(format!("{name}\n  here: {:?}\n  SQLite: {theirs:?}", o.map(|o| (o.errors, o.notes)))),
     }

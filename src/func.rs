@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 /// SQLite stops with an error where a result is too long. Its limit can be changed, but nobody needs less than this.
-const LONGEST: usize = 1_000_000;
+pub const LONGEST: usize = 1_000_000;
 
 /// What SQLite gets as the text of a value. What follows a NUL counts for some functions only, and some versions
 /// replace the other two characters.

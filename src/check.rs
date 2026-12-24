@@ -146,8 +146,7 @@ impl Plan {
             order: Order {
                 unique: ix.unique.then_some(ix.key.len()),
                 fields: Some(parts.len()),
-                // SQLite looks for more of them only where the last one is a rowid.
-                more: t.without_rowid,
+                more: false,
                 parts,
                 before: vec![],
             },
@@ -718,7 +717,13 @@ impl Checker<'_> {
             if matches!(kind, "view" | "trigger") && !(0..=highest).contains(&o.root) {
                 self.report.error(|| format!("{}: invalid root page {}", o.name, o.root));
             }
+            // SQLite insists on these letters coming first, without a space or comment.
+            let starts = text.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("cr"));
+            if !starts && (o.sql.is_some() || matches!(kind, "virtual table" | "view" | "trigger")) {
+                self.report.error(|| format!("{}: invalid schema entry", o.name));
+            }
             match kind {
+                "virtual table" | "view" | "trigger" if !starts => {}
                 "virtual table" => match virtual_table(text) {
                     Some(v) => {
                         self.same(o, &v.name, &v.name);
@@ -767,13 +772,18 @@ impl Checker<'_> {
                 self.report.error(|| format!("{}: defined before its table", o.name));
             }
         }
+        // Where SQLite keeps the last numbers of AUTOINCREMENT. Without this, or with another shape, it refuses to add rows.
+        let numbers = groups.get("sqlite_sequence").and_then(|g| g.0).is_some_and(|o| {
+            let t = o.sql.as_deref().and_then(|s| Table::parse(s, self.db.encoding, self.db.descending()));
+            t.is_none_or(|t| t.name == "sqlite_sequence" && !t.without_rowid && t.cols.len() == 2)
+        });
         let stats = Mutex::new(Stats::default());
         rayon::join(
             || self.freelist(),
             || {
                 groups.par_iter().for_each(|(_, (t, ix))| {
                     let rows = match t {
-                        Some(t) => self.table(t, ix),
+                        Some(t) => self.table(t, ix, numbers),
                         None => {
                             for i in ix {
                                 self.report.error(|| format!("{}: index on a missing table {}", i.name, i.table));
@@ -865,6 +875,13 @@ impl Checker<'_> {
         if !(kind == o.kind && named && placed) {
             self.report.error(|| format!("{}: schema entry does not match its definition", o.name));
         }
+        // SQLite reads it in any case, but VACUUM looks for this, and leaves out the others without a word. It copies
+        // virtual tables in another way, and makes a new sqlite_sequence.
+        let made = kind == "index" || kind == "table" && o.root > 0 && own != "sqlite_sequence";
+        if made && o.sql.as_ref().is_some_and(|s| !s.starts_with("CRE")) {
+            self.report
+                .error(|| format!("{}: the definition does not begin with CREATE; VACUUM would drop it", o.name));
+        }
     }
 
     /// Structure only, for objects whose definition is not understood.
@@ -877,7 +894,7 @@ impl Checker<'_> {
         self.walk(&o.name, root, kind, &Nothing).rows
     }
 
-    fn table(&self, o: &Object, indexes: &[&Object]) -> u64 {
+    fn table(&self, o: &Object, indexes: &[&Object], numbers: bool) -> u64 {
         let enc = self.db.encoding;
         let desc_ok = self.db.descending();
         let table = o.sql.as_deref().and_then(|s| Table::parse(s, enc, desc_ok));
@@ -889,6 +906,11 @@ impl Checker<'_> {
             return self.structure(o);
         };
         self.same(o, &table.name, &table.name);
+        if table.autoincrement && !numbers {
+            self.report.error(|| {
+                format!("{}: AUTOINCREMENT needs the table sqlite_sequence(name,seq), which is missing", o.name)
+            });
+        }
         let mut plans = vec![];
         let mut automatic = vec![];
         for i in indexes {

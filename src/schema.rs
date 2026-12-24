@@ -79,6 +79,7 @@ pub struct Table {
     /// The INTEGER PRIMARY KEY column, stored as the rowid.
     pub rowid_alias: Option<usize>,
     pub without_rowid: bool,
+    pub autoincrement: bool,
     pub strict: bool,
     /// UNIQUE and PRIMARY KEY constraints, in the order that numbers the automatic indexes.
     pub constraints: Vec<Constraint>,
@@ -549,6 +550,7 @@ impl Table {
             cols: b.cols,
             rowid_alias: b.rowid_alias,
             without_rowid,
+            autoincrement: b.autoincrement,
             strict,
             constraints: vec![],
             checks: vec![],

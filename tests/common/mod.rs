@@ -217,8 +217,36 @@ pub fn trouble(p: &Path) -> Result<(), String> {
             }
         }
     }
-    write("REINDEX").map_err(|e| e.1)?;
+    // Whether rows can be added. Only damage counts: values may be missing, or not allowed. Without triggers, as SQLite
+    // 3.55.0 writes beyond its memory in one of its own tests, delete4, when a trigger changes a table that is being read.
+    // In a connection of its own, as going back to a savepoint confuses SQLite if an old version wrote the file.
+    let other = Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| e.to_string())?;
+    other
+        .set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)
+        .map_err(|e| e.to_string())?;
+    for name in list.iter().filter(|t| t.0 == "table").map(|t| quote(&t.1)) {
+        let r = other.execute_batch(&format!("BEGIN; INSERT INTO {name} DEFAULT VALUES"));
+        // A conflict may have ended it already.
+        if !other.is_autocommit() {
+            other.execute_batch("ROLLBACK").map_err(|e| e.to_string())?;
+        }
+        if let Err(e) = r
+            && matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase))
+        {
+            return Err(format!("no row can be added to {name}: {e}"));
+        }
+    }
+    drop(other);
+    // It drops sqlite_sequence where no table needs it.
+    let everything = "SELECT count(*) FROM sqlite_schema WHERE name <> 'sqlite_sequence'";
+    let everything = || c.query_row(everything, [], |r| r.get::<_, i64>(0)).unwrap_or(-1);
+    let before = everything();
     write("VACUUM").map_err(|e| e.1)?;
+    if everything() < before {
+        return Err("something is lost after VACUUM".into());
+    }
+    // Not before it, as this repairs what VACUUM would stumble over.
+    write("REINDEX").map_err(|e| e.1)?;
     match run("PRAGMA integrity_check").map_err(|e| e.1)? {
         1 => Ok(()),
         n => Err(format!("{n} errors after VACUUM")),
@@ -256,9 +284,10 @@ pub fn survives(original: &Path) -> bool {
             return Ok(list("PRAGMA integrity_check")? == ["ok"]);
         }
         if other == "VACUUM" {
-            let before = list(tables)?;
+            let everything = "SELECT lower(printf('%s', name)) FROM sqlite_schema ORDER BY 1";
+            let before = (list(tables)?, list(everything)?);
             run("VACUUM")?;
-            return Ok(list(tables)? == before && list("PRAGMA integrity_check")? == ["ok"]);
+            return Ok((list(tables)?, list(everything)?) == before && list("PRAGMA integrity_check")? == ["ok"]);
         }
         for (kind, sql) in drops {
             for name in list(sql)? {
@@ -277,9 +306,11 @@ pub fn survives(original: &Path) -> bool {
 
 /// Whether these errors are only about the texts of the schema, and SQLite, which does not see them, really fails later.
 pub fn broken_later(p: &Path, errors: &[String]) -> bool {
-    !errors.is_empty()
-        && errors.iter().all(|e| e.ends_with("schema entry does not match its definition"))
-        && !survives(p)
+    let texts = ["schema entry does not match its definition", "VACUUM would drop it"];
+    let only = |texts: &[&str]| !errors.is_empty() && errors.iter().all(|e| texts.iter().any(|t| e.ends_with(t)));
+    only(&texts) && !survives(p)
+        || only(&["sqlite_sequence(name,seq), which is missing"])
+            && trouble(p).is_err_and(|e| e.starts_with("no row can be added"))
 }
 
 pub fn schemas() -> Vec<(&'static str, &'static str)> {

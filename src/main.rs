@@ -16,8 +16,9 @@ Options:
   -a, --accept-notes   exit with 0 even if the notes list something that was not checked, such as
                        full-text search or unknown functions; but not definitions that cannot be
                        read, or a file that is cut off, as those can be damage
-  -l, --lock           lock the database like a reader of SQLite, so that it cannot change during the
-                       check; others can still read, and write in WAL mode (Linux and macOS)
+  -l, --lock           lock the database like a reader of SQLite, so that it does not change during the
+                       check; others can still read, and write in WAL mode (Linux and macOS). If nobody
+                       has a database in WAL mode open, it can change, which is noticed
   -q, --quiet          print only problems; with -a, not the notes either
   -h, --help           show this help
   -V, --version        show the version

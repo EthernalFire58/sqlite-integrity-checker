@@ -153,6 +153,16 @@ fn every_value_in_the_file_header() {
     for len in (0..b.len()).step_by(61).chain((1..5).map(|n| b.len() - n * PAGE)) {
         variants.push((format!("{len} of {} bytes", b.len()), b[..len].to_vec()));
     }
+    // The number of pages counts only if the same version of SQLite wrote it that made the last change.
+    let pages = b.len() / PAGE;
+    for n in [0, 1, 2, pages - 1, pages, pages + 1, pages + 1000, 0x7fff_ffff, 0xffff_ffff] {
+        for change in [0, 1, 0xffff_ffff] {
+            let mut c = b.clone();
+            set(&mut c, 28, 4, n);
+            set(&mut c, 92, 4, change ^ get(&b, 24, 4));
+            variants.push((format!("{n} instead of {pages} pages, change counter {change}"), c));
+        }
+    }
     variants.finish();
 }
 

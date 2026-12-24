@@ -1623,8 +1623,12 @@ fn arith(op: Bin, a: Val, b: Val, enc: Encoding) -> Result<Val<'static>, Unsure>
                 _ => Err(Unsure),
             },
         };
-        let mut s = part(a)?;
-        s.extend(part(b)?);
+        let (mut s, b) = (part(a)?, part(b)?);
+        // Columns that double each other's text would take all memory.
+        if s.len() + b.len() > func::LONGEST {
+            return Err(Unsure);
+        }
+        s.extend(b);
         return Ok(Val::Text(Cow::Owned(s)));
     }
     if matches!(op, Bin::BitAnd | Bin::BitOr | Bin::Shl | Bin::Shr) {

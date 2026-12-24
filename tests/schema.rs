@@ -259,8 +259,20 @@ fn exact_texts_of_the_schema() {
     let (mut same, mut stricter, mut wrong) = (0, 0, vec![]);
     for enc in ["UTF-8", "UTF-16le"] {
         for name in names {
-            for col in ["type", "name", "tbl_name"] {
-                for v in values {
+            for col in ["type", "name", "tbl_name", "sql"] {
+                let words = [
+                    "replace(@, 'CREATE', 'cREATE')",
+                    "replace(@, 'CREATE', 'CReATE')",
+                    "replace(@, 'CREATE', 'CReate')",
+                    "replace(@, 'CREATE', 'CREaTE')",
+                    "replace(@, 'CREATE', 'CREATe')",
+                    "replace(@, ' TABLE', ' table')",
+                    "' ' || @",
+                    "'/**/' || @",
+                    "@ || ' '",
+                    "@ || ';'",
+                ];
+                for v in if col == "sql" { &words[..] } else { &values } {
                     let change =
                         format!("UPDATE sqlite_schema SET {col} = {} WHERE name = '{name}'", v.replace('@', col));
                     let what = format!("{enc}: {change}");
@@ -269,10 +281,12 @@ fn exact_texts_of_the_schema() {
                     let ours = sqlite_parcheck::check_file(&t.0).unwrap();
                     let theirs = sqlite_verdict(&t.0);
                     if ours.error_count == 0 && !ours.incomplete {
-                        assert_eq!(theirs, Ok(vec![]), "{what}");
+                        assert_eq!(theirs, Ok(vec![]), "{what}: nothing was found");
                         assert!(survives(&t.0), "{what}: SQLite breaks it later, but nothing was found");
                         same += 1;
-                    } else if theirs == Ok(vec![]) && ours.error_count > 0 {
+                    } else if theirs != Ok(vec![]) {
+                        assert!(ours.error_count > 0, "{what}: {theirs:?}, here: {:?}", ours.notes);
+                    } else if ours.error_count > 0 {
                         // These never come from SQLite, and with some of them, it goes wrong in UTF-16 only.
                         let known = name.starts_with("sqlite_autoindex") && col == "name" && v.starts_with(['@', 'C']);
                         if !known && survives(&t.0) {
@@ -393,10 +407,118 @@ fn rows_of_the_schema() {
         }
     }
     let variants: Vec<_> = changes.into_iter().map(|c| (c.clone(), file(&format!("{base} {c}")))).collect();
-    // SQLite ignores many of these, such as rows of an unknown type, but it never writes them.
     let sound = compare_except(&variants, |errors| !errors.is_empty());
+    // SQLite ignores many of these, such as rows of an unknown type, but sooner or later, each does harm.
+    let (sums, harmless): (Vec<_>, Vec<_>) = variants
+        .par_iter()
+        .chain([("unchanged".to_string(), file(base))].par_iter())
+        .filter_map(|(what, b)| {
+            let t = Temp::new("harmless");
+            std::fs::write(&t.0, b).unwrap();
+            let errors = sqlite_parcheck::check_file(&t.0).ok()?.errors;
+            if sqlite_verdict(&t.0) != Ok(vec![]) {
+                return None;
+            }
+            // Those without errors show that this is no matter of course.
+            let fine = survives(&t.0);
+            Some(((!errors.is_empty(), fine), (!errors.is_empty() && fine).then(|| format!("{what}: {errors:?}"))))
+        })
+        .unzip();
+    let harmless: Vec<_> = harmless.into_iter().flatten().collect();
+    let count = |v| sums.iter().filter(|s| **s == v).count();
+    println!(
+        "{} do harm later, {} sound ones do not, {} do",
+        count((true, false)),
+        count((false, true)),
+        count((false, false))
+    );
+    assert!(harmless.is_empty(), "{harmless:#?}");
+    // The three are a view of a table that does not exist, as after DROP TABLE.
+    assert!(count((true, false)) > 100 && count((false, true)) > 100 && count((false, false)) == 3);
     println!("{} variants, {sound} of them sound", variants.len());
     assert!(sound > 100 && sound < variants.len() / 2);
+}
+
+/// SQLite's check overlooks surplus values in the indexes of tables WITHOUT ROWID, but VACUUM then calls them malformed.
+#[test]
+fn surplus_values_without_rowid() {
+    let mut found = 0;
+    for (index, table) in [("b", ""), ("b, c", ""), ("b", ", UNIQUE (c, a)")] {
+        // With another order of texts, the key has to be there a second time. The definition says otherwise.
+        let make = |change: &str| {
+            file(&format!(
+                "CREATE TABLE t(a TEXT COLLATE NOCASE PRIMARY KEY, b, c{table}) WITHOUT ROWID;
+                 CREATE INDEX i ON t({index}, a COLLATE BINARY); INSERT INTO t VALUES ('x', 1, 2), ('y', 2, 3); {change}"
+            ))
+        };
+        let t = Temp::new("surplus");
+        for (change, fine) in
+            [("", true), ("UPDATE sqlite_schema SET sql = replace(sql, 'BINARY', 'NOCASE') WHERE name = 'i'", false)]
+        {
+            std::fs::write(&t.0, make(change)).unwrap();
+            assert_eq!(sqlite_verdict(&t.0), Ok(vec![]));
+            assert_eq!(trouble(&t.0).is_ok(), fine, "{index} {table}: {:?}", trouble(&t.0));
+            std::fs::write(&t.0, make(change)).unwrap();
+            let o = sqlite_parcheck::check_file(&t.0).unwrap();
+            assert_eq!(o.errors.iter().any(|e| e.contains("wrong number of values")), !fine, "{:?}", o.errors);
+            assert!(!fine || o.error_count == 0, "{:?}", o.errors);
+            found += usize::from(!fine);
+        }
+    }
+    assert_eq!(found, 3);
+}
+
+/// AUTOINCREMENT needs a table for its last numbers. SQLite's check does not look for it, but nothing can be added.
+#[test]
+fn table_of_the_last_numbers() {
+    let base = "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, a); INSERT INTO t(a) VALUES ('x'), ('y'); \
+                CREATE TABLE u(a); INSERT INTO u VALUES (1);";
+    let other = |sql: &str| format!("UPDATE sqlite_schema SET sql = '{sql}' WHERE name = 'sqlite_sequence'");
+    let list: [(String, bool); 15] = [
+        (String::new(), true),
+        ("DELETE FROM sqlite_sequence".into(), true),
+        ("INSERT INTO sqlite_sequence VALUES ('t', 1), ('t', 'x'), (NULL, NULL), ('gone', 7)".into(), true),
+        (other("CREATE TABLE sqlite_sequence(name,seq)"), true),
+        (other("CREATE TABLE sqlite_sequence(a TEXT, b INT)"), true),
+        (other("CREATE TABLE SQLITE_sequence(name,seq)"), false),
+        (other("CREATE TABLE sqlite_sequence(name\u{c}seq)"), false),
+        (other("CREATE TABLE sqlite_sequence(name)"), false),
+        (other("CREATE TABLE sqlite_sequence(name,seq,x)"), false),
+        (other("CREATE TABLE sqlite_sequencf(name,seq)"), false),
+        ("DELETE FROM sqlite_schema WHERE name = 'sqlite_sequence'".into(), false),
+        (
+            "UPDATE sqlite_schema SET name = 'other', tbl_name = 'other', sql = 'CREATE TABLE other(name,seq)' \
+          WHERE name = 'sqlite_sequence'"
+                .into(),
+            false,
+        ),
+        // Without AUTOINCREMENT, nobody needs it.
+        (
+            "DELETE FROM sqlite_schema WHERE name = 'sqlite_sequence'; UPDATE sqlite_schema \
+          SET sql = 'CREATE TABLE t(id INTEGER PRIMARY KEY, a)' WHERE name = 't'"
+                .into(),
+            true,
+        ),
+        ("UPDATE sqlite_schema SET sql = replace(sql, 'CREATE', 'create') WHERE name = 'sqlite_sequence'".into(), true),
+        (
+            "UPDATE sqlite_schema SET sql = 'CREATE TABLE sqlite_sequence(name)' WHERE name = 'sqlite_sequence'; \
+          UPDATE sqlite_schema SET sql = 'CREATE TABLE t(id INTEGER PRIMARY KEY, a)' WHERE name = 't'"
+                .into(),
+            true,
+        ),
+    ];
+    for (change, fine) in list {
+        let b = file(&format!("{base} {change}"));
+        let t = Temp::new("sequence");
+        std::fs::write(&t.0, &b).unwrap();
+        let add = Connection::open(&t.0).unwrap().execute("INSERT INTO t(a) VALUES (1)", []);
+        assert_eq!(add.is_ok(), fine, "{change}: {add:?}");
+        let o = sqlite_parcheck::check_file(&t.0).unwrap();
+        let found = o.errors.iter().any(|e| e.starts_with("t: AUTOINCREMENT needs"));
+        assert_eq!(found, !fine, "{change}: {:?}", o.errors);
+        // Without its definition, the page of the table belongs to nobody.
+        assert!(!fine || o.errors.iter().all(|e| e == "page 3: never used"), "{change}: {:?}", o.errors);
+    }
 }
 
 /// Each character of some definitions replaced by others, some of them only half of one.
