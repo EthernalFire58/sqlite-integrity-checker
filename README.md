@@ -178,12 +178,13 @@ difference. This found several cases in which the versions do not agree, two of 
 and which are now reported as not verified.
 
 **6. Tests of the tests.** Would the tests notice if the program were wrong? [`tests/mutants.sh`](tests/mutants.sh) breaks
-the program in some 2,300 ways, one at a time, such as a `<` that becomes `<=`, and runs the tests each time. In the last
-complete run, they noticed 2,123 of 2,330 changes, 31 more made the program run forever or far too long, and 176 went
-unnoticed. Five of the 176 were real gaps, such as a cell that overlaps the list of cells, and there are tests for them
-now. According to a review of the list, the others do not lead to a wrong verdict: they only change the speed or a message,
-move a limit by one, make the program more cautious, remove a check that is made elsewhere as well, or concern Windows and
-databases over 1 GiB, which other tests cover. Closing such gaps has uncovered several mistakes in the program. The
+the program in some 2,900 ways, one at a time, such as a `<` that becomes `<=`, and runs the tests each time. In the last
+complete run, 2,718 of the changes compiled. The tests noticed 2,490 of them, 45 more made the program run forever or far
+too long, and 183 went unnoticed. A few of the 183 were real gaps, such as JSON keys with escapes, and there are tests for
+them now. According to a review of the list, the others do not lead to a wrong verdict: they only change the speed or a
+message, move a limit by one, make the program more cautious, remove a check that is made elsewhere as well, or concern
+Windows and databases over 1 GiB, which other tests cover, or `--lock` on systems that do not have it. Closing such gaps has
+uncovered several mistakes in the program. The
 [results](https://github.com/EthernalFire58/sqlite-integrity-checker/actions/workflows/mutants.yml) list every change that
 went unnoticed.
 
