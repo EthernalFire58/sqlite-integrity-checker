@@ -682,6 +682,60 @@ mod tests {
         assert!(numbers > 5000 && texts.len() > 150_000, "{numbers} of {}", texts.len());
     }
 
+    /// The rule itself, computed in another way and exactly: newer versions of SQLite are right about all of these
+    /// numbers, so that comparing with one of them would not show that the rule is too generous.
+    #[test]
+    fn distance_from_the_middle() {
+        let mut state = 0x0dec_1a15_u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 8) % n
+        };
+        let mut refused = [0; 2];
+        for i in 0..400_000 {
+            let number = 1 + below(10u64.pow(1 + i % 15) - 1);
+            let k = below(23) as u32;
+            let (n, power) = (u128::from(number), 10u128.pow(k));
+            let digits = number.to_string();
+            let (a, b) = digits.split_at(below(digits.len() as u64 + 1) as usize);
+            let exp = |e: u32| b.len() as i32 + if i % 2 == 0 { e as i32 } else { -(e as i32) };
+            let text = [format!("{a}.{b}e{}", exp(k)), format!("{a}.{b}E{:+}", exp(k))][(i / 2 % 2) as usize].clone();
+            let expected = if i % 2 == 0 {
+                n * power < 1 << 63 || (n * power) as f64 as u128 == n * power
+            } else {
+                // 53 bits before the point, and the next eleven after it.
+                let mut shift = 0;
+                while (n << shift) / power < 1 << 52 {
+                    shift += 1;
+                }
+                ((n << shift) % power * 2048 / power).abs_diff(1024) > 8
+            };
+            assert_eq!(portable_decimal(&text), expected, "{text}");
+            refused[(i % 2) as usize] += u32::from(!expected);
+        }
+        assert!(refused[0] > 10_000 && refused[1] > 1_000, "{refused:?}");
+        for (text, expected) in [
+            // Without an exponent, all bits of the point count.
+            ("0.1", true),
+            ("123456789012345e4", true),
+            ("123456789012345e5", false),
+            ("1e22", true),
+            ("1e23", false),
+            ("1e-22", true),
+            ("1e-23", false),
+            // The same as 1e-22.
+            ("10e-23", true),
+            ("1.00e-20", true),
+            ("0e99", false),
+            ("0.0", true),
+            ("1234567890123456", false),
+        ] {
+            assert_eq!(portable_decimal(text), expected, "{text}");
+        }
+    }
+
     #[test]
     fn numeric_text() {
         assert!(matches!(text_to_number(b" 12 "), Some(Val::Int(12))));

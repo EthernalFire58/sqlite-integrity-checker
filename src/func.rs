@@ -590,6 +590,63 @@ mod tests {
         assert!(certain > all.len() / 3, "{certain} of {}", all.len());
     }
 
+    /// These are all certain, not only right.
+    #[test]
+    fn json_escapes() {
+        let texts = [
+            r"\u00e9",
+            r"\u0041",
+            r"\u20AC",
+            r"\u20ac.",
+            r"\ud83d\ude00",
+            r"\uD83D\uDE00!",
+            r"a\ud800\udc00b",
+            r"\udbff\udfff",
+            r"\ud801\udc37\u0041",
+            r"\u00e9\n",
+            r"\u0041\u00e9",
+            r"\ue000",
+            r"\ud7ff",
+            r"\b\f\n\r\t\/\\",
+            "\\\"",
+        ];
+        let all: Vec<_> = texts
+            .iter()
+            .flat_map(|t| [format!(r#"'["{t}"]' ->> 0"#), format!(r#"json_extract('{{"a":"{t}"}}', '$.a')"#)])
+            .collect();
+        assert_eq!(compare_all("escapes", &all), all.len());
+        let words = ["true", "false", "null", "[true,false]", " true "];
+        let words: Vec<_> = words
+            .iter()
+            .flat_map(|w| [format!("'[{w}]' ->> 0"), format!("json_extract('{{\"a\":{w}}}', '$.a')")])
+            .chain([r#"'{"a":1 , "b":2}' ->> 'b'"#.into(), r#"'{ "a" : 1,"b" :[ 2 ]}' -> 'b'"#.into()])
+            .collect();
+        assert_eq!(compare_all("words", &words), words.len());
+        // Half a pair, or what is none: versions differ, or could.
+        let halves = [r"\ud83d", r"\ude00", r"\ud83d\u0041", r"\ud83dA", r"\u0041\ude00", r"\u0000"];
+        let halves: Vec<_> = halves.iter().map(|t| format!(r#"'["{t}"]' ->> 0"#)).collect();
+        assert_eq!(compare_all("halves", &halves), 0);
+    }
+
+    /// The order of the bytes is another one in UTF-16, but not for all versions.
+    #[test]
+    fn order_of_utf16() {
+        let (big, small) = ("\u{10000}", "\u{fffd}");
+        for f in [Func::Min, Func::Max] {
+            for enc in [Encoding::Utf8, Encoding::Utf16le, Encoding::Utf16be] {
+                let run = |a: &str, b: &str| {
+                    let text = |s: &str| Val::Text(Cow::Owned(enc.encode_result(s).unwrap()));
+                    call(f, &[text(a), text(b)], &Coll::Binary, enc).ok().map(|v| show_ours(&v, enc))
+                };
+                let expected = |s: &str| Some(show(ValueRef::Text(s.as_bytes())));
+                let of = |small, big| expected(if f == Func::Min { small } else { big });
+                assert_eq!(run(big, small), if enc == Encoding::Utf8 { of(small, big) } else { None });
+                assert_eq!(run("a", big), if enc == Encoding::Utf16le { None } else { of("a", big) });
+                assert_eq!(run("b", "a"), of("a", "b"));
+            }
+        }
+    }
+
     #[test]
     fn paths_and_depth() {
         for (p, want) in [

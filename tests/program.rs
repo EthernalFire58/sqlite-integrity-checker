@@ -104,7 +104,7 @@ fn accepted_notes() {
         let f = t.0.to_str().unwrap();
         assert_eq!(run(&[f]).0, 2, "{what}");
         let (code, out, _) = run(&["-a", f]);
-        assert!(code == 0 && out.contains("note: ") && out.contains("INCOMPLETE"), "{what}: {out}");
+        assert!(code == 0 && out.contains("note: ") && out.contains("list what could not be checked"), "{what}: {out}");
         assert_eq!(run(&["-a", "-q", f]), (0, String::new(), String::new()), "{what}");
     }
     for (what, sql) in [
@@ -125,6 +125,28 @@ fn accepted_notes() {
                 code > 0 && (out.contains("CORRUPT") || out.contains("which --accept-notes does not")),
                 "{what}: {out}"
             );
+        }
+    }
+}
+
+/// SQLite 3.31 computes what is constant beforehand, and stops with an error at all of these that it knows, though no row
+/// needs the value. Newer versions do not, so only the note is looked at here.
+#[test]
+fn constants_that_fail() {
+    for constant in
+        ["json_extract('{', '$.a')", "'[' -> 0", "abs(-9223372036854775807 - 1)", "'a' LIKE 'b' ESCAPE 'cd'"]
+    {
+        for place in ["CHECK (a = 1 OR X)", "CHECK (CASE WHEN a = 1 THEN 1 ELSE X END)", "CHECK (coalesce(a, X))"] {
+            let sql = format!("CREATE TABLE t(a {})", place.replace('X', constant)).replace('\'', "''");
+            let t = database(
+                "constant",
+                &format!(
+                    "CREATE TABLE t(a); INSERT INTO t VALUES (1), (1); PRAGMA writable_schema = ON;
+                    UPDATE sqlite_schema SET sql = '{sql}';"
+                ),
+            );
+            let (code, out, _) = run(&[t.0.to_str().unwrap()]);
+            assert!(code == 2 && out.contains("t: SQLite could stop with an error"), "{sql}: {out}");
         }
     }
 }
