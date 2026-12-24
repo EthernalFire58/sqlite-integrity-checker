@@ -150,8 +150,8 @@ fn column_names(c: &Connection) -> String {
 }
 
 /// Whether SQLite does not find something in the index that it sees when it reads all of it, or cannot write to it, or
-/// ruins it when it does.
-fn unusable(p: &std::path::Path) -> Option<String> {
+/// ruins it when it does. `rows` are those that are said to be damaged.
+fn unusable(p: &std::path::Path, rows: &[i64]) -> Option<String> {
     let c = Connection::open(p).unwrap();
     type Found = BTreeSet<(i64, String, i64)>;
     // SQLite keeps some of the index in memory, and does not notice changes in the same connection.
@@ -190,25 +190,43 @@ fn unusable(p: &std::path::Path) -> Option<String> {
         // content then.
         let sql: String = c.query_row("SELECT lower(sql) FROM sqlite_schema WHERE name = 'f'", [], |r| r.get(0))?;
         let mut s = c.prepare("SELECT rowid FROM f WHERE f MATCH ?")?;
+        // Others could mean something else to the tokenizer.
+        let simple = |w: &str| w.chars().all(|c| c.is_alphanumeric() && c != '\u{fffd}');
+        let mut at_place = BTreeMap::new();
+        for (word, places) in &words {
+            let word = String::from_utf8_lossy(word);
+            at_place.extend(places.iter().filter(|p| p.2 >= 0).map(|(doc, col, at)| ((*doc, col, *at), word.clone())));
+        }
         let plain = whole && !sql.contains("porter") && !sql.contains("trigram") && !sql.contains("separators");
         for part in sql.split("pre").skip(1).filter(|_| plain) {
             let list = part.split_once('=').map_or("", |p| p.1);
             let list: String =
                 list.chars().take_while(|c| "0123456789 ,'".contains(*c)).filter(|c| *c != '\'').collect();
             for n in list.split([' ', ',']).filter_map(|n| n.parse::<usize>().ok()) {
-                let mut rows: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+                let mut queries: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
                 for (word, places) in &words {
                     let start: String = String::from_utf8_lossy(word).chars().take(n).collect();
-                    // Others could mean something else to the tokenizer.
-                    if start.len() == n && start.bytes().all(|c| c.is_ascii_lowercase()) {
-                        rows.entry(start).or_default().extend(places.iter().map(|p| p.0));
+                    if start.chars().count() < n || !simple(&start) {
+                        continue;
+                    }
+                    for (doc, col, at) in places {
+                        let mut add = |q: String| queries.entry(q).or_default().insert(*doc);
+                        add(format!("\"{start}\" *"));
+                        if !col.is_empty() {
+                            add(format!("\"{col}\" : \"{start}\" *"));
+                        }
+                        // Also where in the column it is.
+                        if *at == 0 {
+                            add(format!("\"{col}\" : ^ \"{start}\" *"));
+                        } else if let Some(before) = at_place.get(&(*doc, col, at - 1)).filter(|b| simple(b)) {
+                            add(format!("\"{col}\" : \"{before} {start}\" *"));
+                        }
                     }
                 }
-                for (start, all) in rows {
-                    let found =
-                        s.query_map([format!("\"{start}\" *")], |r| r.get(0))?.collect::<Result<BTreeSet<i64>, _>>()?;
+                for (query, all) in queries {
+                    let found = s.query_map([&query], |r| r.get(0))?.collect::<Result<BTreeSet<i64>, _>>()?;
                     if found != all {
-                        return Ok(Some(format!("{start}* is not found everywhere: {found:?}, {all:?}")));
+                        return Ok(Some(format!("{query} finds {found:?} and not {all:?}")));
                     }
                 }
             }
@@ -233,7 +251,8 @@ fn unusable(p: &std::path::Path) -> Option<String> {
         .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
         .unwrap();
     for (segment, first, last) in segments {
-        let old: Vec<u8> = c.query_row("SELECT block FROM f_data WHERE id = 10", [], |r| r.get(0)).unwrap();
+        let old: Vec<u8> =
+            c.query_row("SELECT CAST(block AS BLOB) FROM f_data WHERE id = 10", [], |r| r.get(0)).unwrap();
         let number = |n: i64| [0x80 | (n >> 14) as u8, 0x80 | (n >> 7) as u8, n as u8 & 0x7f];
         let new = [&old[..4], &[1, 1, 0, 0, 1], &number(segment), &number(first), &number(last)].concat();
         c.execute("UPDATE f_data SET block = ? WHERE id = 10", [&new]).unwrap();
@@ -258,25 +277,80 @@ fn unusable(p: &std::path::Path) -> Option<String> {
         }
     }
     c.execute_batch("ROLLBACK").unwrap();
+    // Differences in two rows may cancel each other out in the checksum of SQLite's check. Not without one of the rows.
+    if c.prepare("SELECT 1 FROM f_content").is_ok() {
+        for id in rows {
+            c.execute_batch("BEGIN").unwrap();
+            let found = c
+                .execute("DELETE FROM f WHERE rowid = ?", [id])
+                .and_then(|_| c.execute_batch("INSERT INTO f(f) VALUES ('integrity-check')"));
+            c.execute_batch("ROLLBACK").unwrap();
+            if let Err(e) = found
+                && e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt)
+            {
+                return Some(format!("SQLite finds damage without row {id}: {e}"));
+            }
+        }
+    }
+    // Makes the index again from the text.
+    if c.prepare("SELECT 1 FROM f_content").is_ok() {
+        type Place = (Vec<u8>, i64, String, i64);
+        let words = || -> rusqlite::Result<Vec<Place>> {
+            let c = Connection::open(p)?;
+            c.execute_batch("CREATE VIRTUAL TABLE temp.v USING fts5vocab(main, f, instance)")?;
+            let mut s =
+                c.prepare("SELECT term, doc, ifnull(col, ''), ifnull(offset, -1) FROM v ORDER BY 1, 2, 3, 4")?;
+            let row = |r: &rusqlite::Row| {
+                let word = r.get_ref(0)?.as_bytes_or_null()?.unwrap_or_default().to_vec();
+                Ok((word, r.get(1)?, r.get(2)?, r.get(3)?))
+            };
+            s.query_map([], row)?.collect()
+        };
+        let before = words().unwrap();
+        // Not possible if only a part of the text is there.
+        if c.execute_batch("INSERT INTO f(f) VALUES ('rebuild')").is_ok() && words().unwrap() != before {
+            return Some("the index did not have the words of the text".into());
+        }
+    }
     // Writes the whole index anew.
     let merge = "INSERT INTO f(rowid) VALUES (987654321); INSERT INTO f(f) VALUES ('optimize')";
     let merge = c.execute_batch(merge).err().map(|e| e.to_string());
     merge.or_else(|| sqlite_verdict(p).map_or_else(Some, |e| e.first().cloned()))
 }
 
+fn number(data: &[u8], at: &mut usize) -> usize {
+    let mut n = 0;
+    loop {
+        let b = data[*at];
+        *at += 1;
+        n = n << 7 | usize::from(b & 0x7f);
+        if b < 0x80 {
+            return n;
+        }
+    }
+}
+
+/// The first page of each segment, from the list of these.
+fn first_pages(list: &[u8]) -> BTreeMap<i64, i64> {
+    let newer = list[4..].starts_with(&[0xff, 0, 0, 1]);
+    let mut at = if newer { 8 } else { 4 };
+    let mut next = || number(list, &mut at);
+    let (levels, _, _) = (next(), next(), next());
+    let mut pages = BTreeMap::new();
+    for _ in 0..levels {
+        let _ = next();
+        for _ in 0..next() {
+            // Its number and its first page. The last page follows, and in the newer format five other numbers.
+            pages.insert(next() as i64, next() as i64);
+            (0..if newer { 6 } else { 1 }).for_each(|_| _ = next());
+        }
+    }
+    pages
+}
+
 /// The words that begin on a page.
 fn words_of(page: &[u8]) -> Vec<Vec<u8>> {
-    let number = |at: &mut usize| {
-        let mut n = 0;
-        loop {
-            let b = page[*at];
-            *at += 1;
-            n = n << 7 | usize::from(b & 0x7f);
-            if b < 0x80 {
-                return n;
-            }
-        }
-    };
+    let number = |at: &mut usize| number(page, at);
     let (mut at, mut word, mut place) = (usize::from(page[2]) << 8 | usize::from(page[3]), vec![], 0);
     let mut all: Vec<Vec<u8>> = vec![];
     while at < page.len() {
@@ -291,22 +365,28 @@ fn words_of(page: &[u8]) -> Vec<Vec<u8>> {
     all
 }
 
-/// Whether a segment does not begin with a word, or an entry of `_idx` is not between the words of its page and those before it, or is missing. Words that have
-/// been deleted may be all that a search overlooks then.
+/// Whether a segment does not begin with a word, or an entry of `_idx` is not between the words of its page and those
+/// before it, or is missing. Words that have been deleted may be all that a search overlooks then.
 fn wrong_entries(p: &std::path::Path) -> bool {
     let c = Connection::open(p).unwrap();
     let mut s = c
         .prepare(
-            "SELECT d.id >> 37, block, CAST(term AS BLOB) FROM f_data d
+            "SELECT d.id >> 37, CAST(block AS BLOB), CAST(term AS BLOB), id & 0x7fffffff FROM f_data d
              LEFT JOIN f_idx i ON segid = id >> 37 AND pgno / 2 = id & 0x7fffffff
              WHERE id > 1 << 37 AND id < 1 << 53 AND id >> 31 & 63 = 0 ORDER BY id",
         )
         .unwrap();
     let mut rows = s.query([]).unwrap();
+    let list: Vec<u8> = c.query_row("SELECT CAST(block AS BLOB) FROM f_data WHERE id = 10", [], |r| r.get(0)).unwrap();
+    let first = first_pages(&list);
     let mut before: (i64, Option<Vec<u8>>) = (0, None);
     while let Some(r) = rows.next().unwrap() {
         let (segment, page, key): (i64, Vec<u8>, Option<Vec<u8>>) =
             (r.get(0).unwrap(), r.get(1).unwrap(), r.get(2).unwrap());
+        // Others are left over from a merge.
+        if first.get(&segment).is_none_or(|f| r.get::<_, i64>(3).unwrap() < *f) {
+            continue;
+        }
         if segment != before.0 {
             // Every segment begins with a word, right after the four bytes at the start of the page. In SQLite's source
             // code, this is an assertion.
@@ -366,7 +446,8 @@ fn compare(what: &str, b: &[u8], n: &mut Count) {
         (Ok(o), true) if o.error_count > 0 => {
             let wrong = wrong_entries(&t.0) || lost_list(&t.0, &o.errors);
             // This changes the file.
-            if unusable(&t.0).is_some() {
+            let rows: Vec<i64> = o.errors.iter().filter_map(|e| e.rsplit_once(" row ")?.1.parse().ok()).collect();
+            if unusable(&t.0, &rows).is_some() {
                 n.better += 1;
             } else {
                 assert!(wrong, "{}", show());
@@ -409,7 +490,12 @@ fn sound_indexes() {
             if i % 4 == 0 {
                 let t = Temp::new("usable");
                 std::fs::write(&t.0, &b).unwrap();
-                assert_eq!((wrong_entries(&t.0), unusable(&t.0)), (false, None), "{what}");
+                let ids = |c: Connection| {
+                    let mut s = c.prepare("SELECT id FROM f_docsize ORDER BY random() LIMIT 5")?;
+                    s.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()
+                };
+                let ids = ids(Connection::open(&t.0).unwrap()).unwrap_or_default();
+                assert_eq!((wrong_entries(&t.0), unusable(&t.0, &ids)), (false, None), "{what}");
             }
             n
         })

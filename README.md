@@ -83,7 +83,7 @@ Measured on 4 cores, with the files already in memory. "Tuned" is SQLite with a 
 | 174 MB, `WITHOUT ROWID` table | 0.52 s | 0.16 s | 4.54 s | 3.82 s |
 | 88 MB, many small tables | 0.38 s | 0.11 s | 0.47 s | 0.46 s |
 | 510 MB, large blobs | 0.12 s | 0.05 s | 0.14 s | 0.06 s |
-| 600 MB, full-text search (FTS5) | 3.59 s | 0.94 s | 5.42 s | 5.14 s |
+| 600 MB, full-text search (FTS5) | 3.66 s | 0.96 s | 5.42 s | 5.14 s |
 
 These are medians of several runs. On this shared machine, the times varied by up to 30% from day to day.
 
@@ -184,10 +184,11 @@ with changed bytes: in 120,000 of them, this program missed nothing that SQLite 
 SQLite could really read all rows, find them by their coordinates, delete them, and add others.
 
 Full-text indexes are made with random options and a random history of changes and merges, and then something in one of
-the five tables behind them is changed. In a run with 31,418 such files, both programs called 18,942 damaged and 11,613
-sound, and this one could not check 145 completely. Another 718 were damaged only for this program, and none only for
-SQLite. In 672 of the 718, SQLite then failed to find a word or to change the table. In the other 46, that did not happen,
-but a second look at the index, written separately for the test, confirms the damage.
+the five tables behind them is changed. In a run with 31,418 such files, both programs called 18,942 damaged and 11,598
+sound, and this one could not check 145 completely. Another 733 were damaged only for this program, and none only for
+SQLite, whose check compares a weak checksum of the words. For 693 of the 733, SQLite itself proves the damage: it does
+not find a word, cannot change the table, makes another index from the same text, or its check fails too once one of the
+rows named here is deleted. For the other 40, a second look at the index, written separately for the test, confirms it.
 
 **4. All combinations.** Chance rarely hits the one value that matters. So these tests leave nothing out within some
 limits: every value of each number in the page headers of a small database, of each byte at the start of a cell, and of

@@ -9,6 +9,7 @@ fn fold(a: u64, b: u64) -> u64 {
     r as u64 ^ (r >> 64) as u64
 }
 
+#[derive(Clone)]
 pub struct Hash(u64);
 
 impl Hash {

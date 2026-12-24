@@ -876,52 +876,45 @@ fn positions(list: &[u8], mut f: impl FnMut(i64)) {
     }
 }
 
-/// Entries of the index, with the hash that SQLite uses.
+/// Entries of the index. SQLite's own checksum for them is weak: it overlooks some differences, and others on ARM than on
+/// a PC, as it depends on whether the compiler takes bytes for signed numbers.
 #[derive(Default)]
 struct Entries {
-    all: u64,
+    all: Sum,
     /// For each row, if asked for.
-    rows: Option<HashMap<i64, u64>>,
+    rows: Option<HashMap<i64, Sum>>,
 }
 
 impl Entries {
     fn new(by_row: bool) -> Entries {
-        Entries { all: 0, rows: by_row.then(HashMap::new) }
+        Entries { all: Sum::default(), rows: by_row.then(HashMap::new) }
     }
 
-    fn add(&mut self, rowid: i64, pos: i64, word: &Word) {
-        let of = |h: u64, x: i64| h.wrapping_mul(9).wrapping_add(x as u64);
-        let place = of(of(rowid as u64, pos >> 32), pos & 0xffff_ffff);
-        let h = place.wrapping_mul(word.power).wrapping_add(word.hash);
-        self.all ^= h;
+    fn add(&mut self, rowid: i64, pos: i64, word: &Hash) {
+        let mut h = word.clone();
+        h.int(1, rowid as u64);
+        h.int(2, pos as u64);
+        let h = h.finish();
+        self.all.add(h);
         if let Some(rows) = &mut self.rows {
-            *rows.entry(rowid).or_default() ^= h;
+            rows.entry(rowid).or_default().add(h);
         }
     }
 
     fn merge(&mut self, o: Entries) {
-        self.all ^= o.all;
+        self.all.merge(o.all);
         if let (Some(a), Some(b)) = (&mut self.rows, o.rows) {
-            b.into_iter().for_each(|(k, h)| *a.entry(k).or_default() ^= h);
+            b.into_iter().for_each(|(k, h)| a.entry(k).or_default().merge(h));
         }
     }
 }
 
-/// The part of the hash that depends on the word.
-struct Word {
-    hash: u64,
-    power: u64,
-}
-
-impl Word {
-    fn new(index: Option<usize>, bytes: &[u8]) -> Word {
-        let start = index.map(|i| i64::from(b'0') + i as i64);
-        let all = start.into_iter().chain(bytes.iter().map(|b| i64::from(b.cast_signed())));
-        all.fold(Word { hash: 0, power: 1 }, |w, c| Word {
-            hash: w.hash.wrapping_mul(9).wrapping_add(c as u64),
-            power: w.power.wrapping_mul(9),
-        })
-    }
+/// The part of the hash that depends on the word. The index has a digit before each word: 0, or the number of the prefix.
+fn word_hash(digit: u8, word: &[u8]) -> Hash {
+    let mut h = Hash::new();
+    h.int(0, u64::from(digit));
+    h.bytes(3, word);
+    h
 }
 
 /// Where the readers were at first, and at the end.
@@ -959,7 +952,7 @@ fn merge(
         };
         same.clear();
         same.extend((0..readers.len()).filter(|&i| readers[i].leaf.is_some() && readers[i].word == word));
-        let hash = Word::new(None, &word);
+        let hash = word_hash(word[0], &word[1..]);
         while let Some(&first) = same.iter().min_by_key(|&&i| (readers[i].rowid, i)) {
             let r = &mut readers[first];
             let rowid = r.rowid;
@@ -1093,7 +1086,7 @@ impl TextVisit<'_> {
             n += 1;
             let mut add = |index: usize, part: &[u8]| {
                 if detail == Detail::Full || seen.insert((index, part.to_vec())) {
-                    entries.add(rowid, pos, &Word::new(Some(index), part));
+                    entries.add(rowid, pos, &word_hash(b'0' + index as u8, part));
                 }
             };
             add(0, word);
@@ -1436,13 +1429,14 @@ impl Check<'_> {
         let (of_index, of_text) = (entries?.rows.unwrap_or_default(), texts.entries.rows.unwrap_or_default());
         let mut wrong: BTreeMap<i64, &str> = BTreeMap::new();
         for (row, h) in &of_text {
-            if of_index.get(row).copied().unwrap_or(0) != *h {
+            if of_index.get(row) != Some(h) {
                 wrong.insert(*row, "the index does not suit the text of row");
             }
         }
-        for (row, h) in of_index.iter().filter(|(r, h)| **h != 0 && !texts.by_row.contains_key(r)) {
-            debug_assert!(*h != 0);
-            wrong.insert(*row, "the index still has words of the missing row");
+        for row in of_index.keys().filter(|r| !of_text.contains_key(r)) {
+            let there = texts.by_row.contains_key(row);
+            let missing = "the index still has words of the missing row";
+            wrong.insert(*row, if there { "the index does not suit the text of row" } else { missing });
         }
         if self.shape.sizes {
             for (row, h) in &texts.by_row {
