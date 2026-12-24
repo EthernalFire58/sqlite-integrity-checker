@@ -1,3 +1,5 @@
-# cargo mutants: breaks the program in some 2,000 ways, one at a time; the tests must notice each.
+# cargo mutants: breaks the program in some 2,900 ways, one at a time; the tests must notice each.
 profile = "mutants"
 additional_cargo_args = ["--lib", "--test", "sound", "--test", "corrupt", "--test", "random_schema", "--test", "program", "--test", "schema", "--test", "messages", "--test", "files"]
+# These take long. What only they would notice is left for the second pass.
+additional_cargo_test_args = ["--", "--skip", "grammar::numbers", "--skip", "all_values", "--skip", "rows_of_the_schema", "--skip", "types_in_the_schema"]

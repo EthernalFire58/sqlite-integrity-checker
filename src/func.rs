@@ -661,10 +661,12 @@ mod tests {
         ] {
             assert_eq!(json::path(p), want, "{p}");
         }
-        let nested = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
-        assert!(json::valid(&nested(100)).is_some() && json::valid(&nested(101)).is_none());
-        // This must not exhaust the stack.
-        assert!(json::valid(&"[".repeat(1_000_000)).is_none());
+        for (open, close, levels) in [("[", "]", 1), (r#"{"a":"#, "}", 1), (r#"[{"a":"#, "}]", 2)] {
+            let nested = |n: usize| format!("{}1{}", open.repeat(n / levels), close.repeat(n / levels));
+            assert!(json::valid(&nested(100)).is_some() && json::valid(&nested(100 + levels)).is_none(), "{open}");
+            // This must not exhaust the stack.
+            assert!(json::valid(&open.repeat(1_000_000)).is_none(), "{open}");
+        }
     }
 
     #[test]
