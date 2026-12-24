@@ -4,17 +4,39 @@
 //! `File::lock` of the standard library is no use here: on Unix it takes another kind of lock, which SQLite ignores.
 
 use std::fs::File;
+use std::path::Path;
+use std::time::{Duration, Instant};
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub use system::{Guard, is_reserved, log, shared};
+#[cfg(windows)]
+pub use windows::{Guard, is_reserved, log, shared};
+
+/// How long to wait for others.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Tries until there is a result.
+fn patiently<T>(problem: &str, attempt: impl Fn() -> Result<Option<T>, String>) -> Result<T, String> {
+    let start = Instant::now();
+    loop {
+        if let Some(x) = attempt()? {
+            return Ok(x);
+        }
+        if start.elapsed() > PATIENCE {
+            return Err(problem.into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 mod system {
-    use super::File;
+    use super::{File, Path, patiently};
     use crate::pager::PENDING_BYTE;
     use nix::errno::Errno;
     use nix::fcntl::{FcntlArg, fcntl};
     use nix::libc;
-    use std::time::{Duration, Instant};
+
+    const LOCKED: &str = "another program has locked the database";
 
     /// In the database file.
     const PENDING: (u64, u64) = (PENDING_BYTE, 1);
@@ -26,9 +48,6 @@ mod system {
     const READER: (u64, u64) = (127, 1);
     /// Held by everyone who uses the log. The first one to come clears the index.
     const IN_USE: (u64, u64) = (128, 1);
-
-    /// How long to wait for others.
-    const PATIENCE: Duration = Duration::from_secs(5);
 
     fn range((start, len): (u64, u64), kind: libc::c_int) -> libc::flock {
         libc::flock {
@@ -86,20 +105,6 @@ mod system {
         })
     }
 
-    /// Tries until there is a result.
-    fn patiently<T>(attempt: impl Fn() -> Result<Option<T>, String>) -> Result<T, String> {
-        let start = Instant::now();
-        loop {
-            if let Some(x) = attempt()? {
-                return Ok(x);
-            }
-            if start.elapsed() > PATIENCE {
-                return Err("another program has locked the database".into());
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
     /// Ends all locks of the file when dropped. Closing the file is not enough: a program that is being started by
     /// another thread has a copy of it for a moment, and with it the locks.
     pub struct Guard(pub File);
@@ -112,9 +117,9 @@ mod system {
     }
 
     /// Lets others read, but not write to the file, as long as the result exists.
-    pub fn shared(db: &File) -> Result<Guard, String> {
+    pub fn shared(db: &File, _: &Path) -> Result<Guard, String> {
         let guard = Guard(db.try_clone().map_err(|e| e.to_string())?);
-        patiently(|| {
+        patiently(LOCKED, || {
             // A writer that waits for its turn holds this one, so that no new readers come.
             if !read_lock(db, PENDING)? {
                 return Ok(None);
@@ -137,7 +142,7 @@ mod system {
     pub fn log<T>(index: File, read: impl Fn(&File) -> Option<T>) -> Result<Option<(Guard, T)>, String> {
         let guard = Guard(index);
         let index = &guard.0;
-        let found = patiently(|| {
+        let found = patiently(LOCKED, || {
             match holder(index, IN_USE)? {
                 Holder::Nobody => return Ok(Some(None)),
                 Holder::Writer => return Ok(None),
@@ -161,14 +166,48 @@ mod system {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+/// Taking the locks of SQLite would need unsafe code here. But Windows can keep others from opening a file for writing, and
+/// tells whether someone has. Without that, nobody can change the log either.
+#[cfg(windows)]
+mod windows {
+    use super::{File, Path, patiently};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_SHARE_READ: u32 = 1;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    /// Others can open the database for writing again when this is dropped.
+    pub struct Guard(#[allow(dead_code)] File);
+
+    pub fn shared(_: &File, path: &Path) -> Result<Guard, String> {
+        patiently("another program has the database open; on Windows, --lock only works if none has", || {
+            match File::options().read(true).share_mode(FILE_SHARE_READ).open(path) {
+                Ok(f) => Ok(Some(Guard(f))),
+                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
+                Err(e) => Err(format!("cannot lock the database: {e}")),
+            }
+        })
+    }
+
+    /// Whoever writes has the file open, so there is nobody.
+    pub fn is_reserved(_: &File) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Nobody uses the log.
+    pub fn log<T>(_: File, _: impl Fn(&File) -> Option<T>) -> Result<Option<(Guard, T)>, String> {
+        Ok(None)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
 mod other {
-    use super::File;
+    use super::{File, Path};
     const NO: &str = "locking is not supported on this system; run it without --lock while nobody uses the database";
 
     pub struct Guard;
 
-    pub fn shared(_: &File) -> Result<Guard, String> {
+    pub fn shared(_: &File, _: &Path) -> Result<Guard, String> {
         Err(NO.into())
     }
     pub fn is_reserved(_: &File) -> Result<bool, String> {
@@ -178,5 +217,5 @@ mod other {
         Err(NO.into())
     }
 }
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
 pub use other::{Guard, is_reserved, log, shared};

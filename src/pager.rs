@@ -1,9 +1,12 @@
-//! Read-only page access to a database file, including committed WAL content.
+//! Read-only page access to a database file as SQLite would see it: with what is committed in the write-ahead log, and
+//! without what the rollback journal would undo.
 
 use crate::lock;
 use crate::value::{Encoding, be16, be32};
 use std::collections::HashMap;
 use std::fs::File;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::SystemTime;
@@ -22,10 +25,10 @@ pub enum PtrKind {
 
 type Stamp = Option<(u64, Option<SystemTime>)>;
 
-/// The write-ahead log, up to its last commit when it was opened.
+/// The write-ahead log, up to its last commit when it was opened. Or the rollback journal.
 struct Log {
     file: File,
-    /// It changes when the log starts anew. Until then, others only add to it.
+    /// It changes when the log starts anew. Until then, others only add to it. Not used for the journal.
     start: [u8; 32],
     /// Where the latest version of each page is.
     frames: HashMap<u32, u64>,
@@ -33,8 +36,12 @@ struct Log {
 
 pub struct Db {
     file: File,
+    /// The length of the file, and what it will be after the rollback, if there is a journal.
+    real: u64,
     len: u64,
     wal: Option<Log>,
+    /// Pages as they were before a transaction that was never finished.
+    journal: Option<Log>,
     path: PathBuf,
     /// Of the database and its journal.
     stamps: [Stamp; 2],
@@ -222,15 +229,132 @@ fn read_wal(path: &Path, most: u32) -> Result<Option<(Wal, u32)>, String> {
     Ok(Some((Wal { log: Log { file, start: hdr, frames }, page_size, pages }, last)))
 }
 
+const JOURNAL: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+
 /// A journal with a valid header means a crashed transaction that SQLite would roll back.
 fn has_hot_journal(path: &Path) -> Result<bool, String> {
     let Some(f) = open_sibling(path, "-journal")? else { return Ok(false) };
     let mut b = [0u8; 8];
     match read_at(&f, &mut b, 0) {
-        Ok(()) => Ok(b == [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]),
+        Ok(()) => Ok(b == JOURNAL),
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(e) => Err(format!("cannot read the rollback journal: {e}")),
+        Err(e) => Err(cannot_read(e)),
     }
+}
+
+fn cannot_read(e: std::io::Error) -> String {
+    format!("cannot read the rollback journal: {e}")
+}
+
+struct Journal {
+    log: Log,
+    page_size: usize,
+    /// How long the database is after the rollback.
+    len: u64,
+}
+
+/// Whether the journal names a file for a transaction in several databases, and that file is gone. Then the transaction
+/// was finished, and there is nothing to undo.
+fn is_finished(f: &File, len: u64) -> std::io::Result<bool> {
+    // Longer names are not taken for one.
+    const LONGEST: u32 = if cfg!(windows) { 1040 } else { 512 };
+    let mut end = [0; 16];
+    let Some(at) = len.checked_sub(16) else { return Ok(false) };
+    read_at(f, &mut end, at)?;
+    let (n, sum) = (be32(&end, 0).unwrap_or(0), be32(&end, 4).unwrap_or(0));
+    let at = match at.checked_sub(u64::from(n)) {
+        Some(at) if n > 0 && n <= LONGEST && end[8..] == JOURNAL => at,
+        _ => return Ok(false),
+    };
+    let mut name = vec![0; n as usize];
+    read_at(f, &mut name, at)?;
+    // Some systems have added up signed bytes.
+    let plain = name.iter().fold(0u32, |s, b| s.wrapping_add(u32::from(*b)));
+    let signed = name.iter().fold(0u32, |s, b| s.wrapping_add_signed(i32::from(b.cast_signed())));
+    let name = name.split(|b| *b == 0).next().unwrap_or_default();
+    let usual = name.len().checked_sub(12).is_some_and(|at| {
+        let end = &name[at..];
+        end.starts_with(b"-mj") && end[9] == b'9' && end[3..].iter().all(u8::is_ascii_hexdigit)
+    });
+    if !usual || sum != plain && sum != signed {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    let name = std::ffi::OsStr::from_bytes(name);
+    #[cfg(not(unix))]
+    let name = String::from_utf8_lossy(name).into_owned();
+    Ok(!std::fs::metadata(Path::new(&name)).is_ok_and(|m| !m.is_file() || m.len() > 0))
+}
+
+/// What SQLite does when it opens a database after a crash, but without changing anything. `None` if there is nothing to
+/// undo. `len` is that of the database, and `page_size` what its header says.
+fn read_journal(path: &Path, len: u64, page_size: usize) -> Result<Option<Journal>, String> {
+    let Some(file) = open_sibling(path, "-journal")? else { return Ok(None) };
+    let size = file.metadata().map_err(cannot_read)?.len();
+    // Shorter than the smallest sector that SQLite expects.
+    if size < 512 || is_finished(&file, size).map_err(cannot_read)? {
+        return Ok(None);
+    }
+    let mut head = [0; 28];
+    read_at(&file, &mut head, 0).map_err(cannot_read)?;
+    let word = |b: &[u8], i: usize| be32(b, i).unwrap_or(0);
+    let (pages, sector) = (word(&head, 16), word(&head, 20));
+    let page_size = match word(&head, 24) as usize {
+        0 => page_size,
+        n => n,
+    };
+    if !valid_page_size(page_size) || !sector.is_power_of_two() || !(32..=65536).contains(&sector) {
+        return Ok(None);
+    }
+    let (sector, record) = (u64::from(sector), page_size as u64 + 8);
+    let mut result = Journal {
+        log: Log { file, start: [0; 32], frames: HashMap::new() },
+        page_size,
+        len: u64::from(pages) * page_size as u64,
+    };
+    // If less than a page is missing, it stays so.
+    if len < result.len && result.len < len + page_size as u64 {
+        result.len = len;
+    }
+    let (file, lock_page) = (&result.log.file, (PENDING_BYTE / page_size as u64) as u32 + 1);
+    let mut buf = vec![0; page_size + 8];
+    let mut at = 0;
+    'parts: while at + sector <= size {
+        read_at(file, &mut head, at).map_err(cannot_read)?;
+        if head[..8] != JOURNAL {
+            break;
+        }
+        // Without synchronization, the number is not known in advance.
+        let n = match word(&head, 8) {
+            u32::MAX => (size - sector) / record,
+            n => u64::from(n),
+        };
+        at += sector;
+        for _ in 0..n {
+            let there = size.saturating_sub(at).min(record) as usize;
+            if there < page_size + 4 {
+                break 'parts;
+            }
+            read_at(file, &mut buf[..there], at).map_err(cannot_read)?;
+            let page = word(&buf, 0);
+            if page == 0 || page == lock_page {
+                break 'parts;
+            }
+            if page <= pages {
+                let data = &buf[4..page_size + 4];
+                let sum = (1..page_size.div_ceil(200)).map(|i| u32::from(data[page_size - 200 * i]));
+                let sum = sum.fold(word(&head, 12), u32::wrapping_add);
+                if there < buf.len() || sum != word(&buf, page_size + 4) {
+                    break 'parts;
+                }
+                result.log.frames.insert(page, at + 4);
+                result.len = result.len.max(u64::from(page) * page_size as u64);
+            }
+            at += record;
+        }
+        at = at.next_multiple_of(sector);
+    }
+    Ok(Some(result))
 }
 
 /// As many as there are, up to the size of the header.
@@ -255,7 +379,7 @@ impl Db {
         let mut guard = None;
         let mut index = None;
         if locked {
-            guard = Some(lock::shared(&file)?);
+            guard = Some(lock::shared(&file, path)?);
             if let Some(f) = open_sibling(path, "-shm")? {
                 index = lock::log(f, read_index)?;
             }
@@ -276,17 +400,32 @@ impl Db {
                 hot = has_hot_journal(path)?;
             }
         }
-        if hot {
-            return Err("there is a rollback journal next to this file, probably of an unfinished transaction; \
-                        open the database with SQLite once so that it can recover"
-                .into());
+        let real = meta.len();
+        let start = first_bytes(&file, real).map_err(|e| e.to_string())?;
+        let journal = if hot {
+            let size = match be16(&start, 16) {
+                Some(1) => 65536,
+                n => n.unwrap_or(0),
+            };
+            read_journal(path, real, if valid_page_size(size) { size } else { 4096 })?
+        } else {
+            None
+        };
+        let len = journal.as_ref().map_or(real, |j| j.len);
+        // SQLite takes a single byte for nothing, see below.
+        if real <= 1 && len > 1 {
+            return Err(
+                "the file is empty, but the rollback journal next to it is not; SQLite would delete that journal, \
+                        so make a copy of it before you open the database"
+                    .into(),
+            );
         }
         let wal = match &index {
             Some((_, i)) => read_wal_in_use(path, i)?,
             None => read_wal(path, u32::MAX)?.map(|(w, _)| w),
         };
         // Like SQLite, treat a single byte as nothing: some systems need it for locking.
-        if meta.len() <= 1 {
+        if len <= 1 {
             return match wal {
                 None => Ok(None),
                 Some(_) => {
@@ -298,9 +437,9 @@ impl Db {
         }
         const SHORT: &str = "file is too short to be a database";
         let mut header = vec![0u8; 100];
-        let start = first_bytes(&file, meta.len()).map_err(|_| SHORT)?;
-        match wal.as_ref().and_then(|w| w.log.frames.get(&1).map(|&o| (w, o))) {
-            Some((w, off)) => read_at(&w.log.file, &mut header, off).map_err(|_| SHORT)?,
+        let logs = [wal.as_ref().map(|w| &w.log), journal.as_ref().map(|j| &j.log)];
+        match logs.into_iter().flatten().find_map(|l| l.frames.get(&1).map(|&o| (l, o))) {
+            Some((l, off)) => read_at(&l.file, &mut header, off).map_err(|_| SHORT)?,
             None => header.copy_from_slice(start.get(..100).ok_or(SHORT)?),
         }
         if !header.starts_with(b"SQLite format 3\0") {
@@ -323,6 +462,9 @@ impl Db {
         if wal.as_ref().is_some_and(|w| w.page_size != page_size) {
             return Err("write-ahead log and database disagree on the page size".into());
         }
+        if journal.as_ref().is_some_and(|j| j.page_size != page_size && !j.log.frames.is_empty()) {
+            return Err("rollback journal and database disagree on the page size".into());
+        }
         // SQLite looks at two bits only.
         let encoding = match header[59] & 3 {
             2 => Encoding::Utf16le,
@@ -335,7 +477,7 @@ impl Db {
         }
         let on_disk = match &wal {
             Some(w) => w.pages,
-            None => u32::try_from(meta.len().div_ceil(page_size as u64)).map_err(|_| "file is too large")?,
+            None => u32::try_from(len.div_ceil(page_size as u64)).map_err(|_| "file is too large")?,
         };
         let field = |at| be32(&header, at).unwrap_or(0);
         let in_header = field(28);
@@ -343,16 +485,19 @@ impl Db {
         let pages = in_header.min(on_disk);
         // Each missing page takes memory here, and the number is easily damaged.
         let there =
-            (meta.len() / page_size as u64).saturating_add(wal.as_ref().map_or(0, |w| w.log.frames.len() as u64));
+            (real / page_size as u64).saturating_add(logs.iter().flatten().map(|l| l.frames.len() as u64).sum());
         if u64::from(pages) > there.saturating_add(1 << 20) {
-            return Err(format!("the write-ahead log says there are {pages} pages, but there are only {there}"));
+            let which = if wal.is_some() { "write-ahead log" } else { "rollback journal" };
+            return Err(format!("the {which} says there are {pages} pages, but there are only {there}"));
         }
         let auto_vacuum = field(52) != 0;
         let slots = pages as usize + 1;
         Ok(Some(Db {
             file,
-            len: meta.len(),
+            real,
+            len,
             wal: wal.map(|w| w.log),
+            journal: journal.map(|j| j.log),
             path: path.to_path_buf(),
             stamps,
             start,
@@ -383,7 +528,7 @@ impl Db {
         let mut start = [0; 32];
         file != self.stamps[0]
             || !self.locked && journal != self.stamps[1]
-            || first_bytes(&self.file, self.len).ok().as_ref() != Some(&self.start)
+            || first_bytes(&self.file, self.real).ok().as_ref() != Some(&self.start)
             || self.wal.as_ref().is_some_and(|w| read_at(&w.file, &mut start, 0).is_err() || start != w.start)
     }
 
@@ -408,7 +553,12 @@ impl Db {
 
     /// Whether `read_run` may span several pages: with a log, neighbours can live elsewhere.
     pub fn can_batch(&self) -> bool {
-        self.wal.is_none()
+        self.wal.is_none() && self.journal.is_none()
+    }
+
+    /// Whether this is what SQLite would restore after a crash, and not what is in the file.
+    pub fn rolled_back(&self) -> bool {
+        self.journal.is_some()
     }
 
     /// Reads `n` consecutive pages.
@@ -418,13 +568,19 @@ impl Db {
         }
         debug_assert!(n == 1 || self.can_batch());
         buf.resize(self.page_size * n as usize, 0);
-        let in_wal = self.wal.as_ref().and_then(|w| w.frames.get(&page).map(|&o| (&w.file, o)));
-        let (f, off) = in_wal.unwrap_or((&self.file, u64::from(page - 1) * self.page_size as u64));
-        let left = if in_wal.is_none() { self.len.saturating_sub(off) } else { u64::MAX };
-        let here = usize::try_from(left).map_or(buf.len(), |n| n.min(buf.len()));
-        if here < buf.len() {
+        let logs = [&self.wal, &self.journal].into_iter().flatten();
+        let logged = logs.into_iter().find_map(|l| l.frames.get(&page).map(|&o| (&l.file, o)));
+        let (f, off) = logged.unwrap_or((&self.file, u64::from(page - 1) * self.page_size as u64));
+        let mut here = buf.len();
+        if logged.is_none() {
+            let up_to = |len: u64| usize::try_from(len.saturating_sub(off)).unwrap_or(usize::MAX);
+            here = here.min(up_to(self.len));
+            if here < buf.len() {
+                self.missing.fetch_min(page + (here / self.page_size) as u32, Relaxed);
+            }
+            // The rollback makes the file longer if necessary, with zeros.
+            here = here.min(up_to(self.real));
             buf[here..].fill(0);
-            self.missing.fetch_min(page + (here / self.page_size) as u32, Relaxed);
         }
         read_at(f, &mut buf[..here], off).map_err(|e| format!("cannot read page {page}: {e}"))
     }
@@ -500,6 +656,238 @@ mod tests {
     fn page_sizes() {
         let valid: Vec<usize> = (0..200_000).filter(|&n| valid_page_size(n)).collect();
         assert_eq!(valid, [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]);
+    }
+
+    /// What a crash leaves behind: the database and its journal at some moments of a transaction that never ends.
+    fn crashes(dir: &Path, page: usize, setup: &str, change: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let (db, journal) = (dir.join("live.db"), dir.join("live.db-journal"));
+        for f in [&db, &journal] {
+            let _ = std::fs::remove_file(f);
+        }
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA page_size = {page}; {setup}; CREATE TABLE t(a INTEGER PRIMARY KEY, b); CREATE INDEX i ON t(b);
+             WITH n(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM n WHERE x < 60)
+             INSERT INTO t SELECT x, printf('%.*c', {page} / 9 + x, 'b') FROM n; PRAGMA cache_size = 3; BEGIN;"
+        ))
+        .unwrap();
+        let mut found = vec![];
+        for sql in change.split_inclusive(';') {
+            c.execute_batch(sql).unwrap();
+            found.push((std::fs::read(&db).unwrap(), std::fs::read(&journal).unwrap_or_default()));
+        }
+        drop(c);
+        found
+    }
+
+    /// Lets SQLite recover the database, and compares each byte with what is seen here before. Whether there was anything
+    /// to undo.
+    fn same_rollback(dir: &Path, what: &str, db: &[u8], journal: &[u8]) -> bool {
+        let path = dir.join("crashed.db");
+        let log = sibling(&path, "-journal");
+        std::fs::write(&path, db).unwrap();
+        std::fs::write(&log, journal).unwrap();
+        let ours = Db::open(&path, false);
+        // SQLite would write files of many gigabytes.
+        if journal.len() > 20 && be32(journal, 16).unwrap() > 1 << 18 {
+            return false;
+        }
+        assert!(std::fs::read(&path).unwrap() == db && std::fs::read(&log).unwrap() == journal, "{what}: changed");
+        let c = rusqlite::Connection::open(&path).unwrap();
+        let theirs = c.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0));
+        drop(c);
+        let after = std::fs::read(&path).unwrap();
+        let undone = after != db;
+        match ours {
+            Err(e) if theirs.is_ok() => {
+                // Only where SQLite would throw the journal away with everything in it.
+                assert!(db.len() <= 1 && e.contains("make a copy"), "{what}: {e}");
+            }
+            Err(_) => {}
+            Ok(None) => assert!(after.len() <= 1, "{what}: not empty, but {} bytes", after.len()),
+            Ok(Some(o)) => {
+                assert_eq!(o.len, after.len() as u64, "{what}: length");
+                assert!(!undone || o.rolled_back(), "{what}: the journal was ignored");
+                let mut buf = vec![];
+                for n in 1..=o.pages {
+                    o.read(n, &mut buf).unwrap();
+                    let at = (n as usize - 1) * o.page_size;
+                    let mut page = after[at.min(after.len())..after.len().min(at + o.page_size)].to_vec();
+                    page.resize(o.page_size, 0);
+                    assert!(buf == page, "{what}: page {n} of {} differs", o.pages);
+                }
+            }
+        }
+        for f in [&path, &log] {
+            let _ = std::fs::remove_file(f);
+        }
+        undone
+    }
+
+    const CHANGES: &str = "UPDATE t SET b = b || 'x' WHERE a % 7 = 0; DELETE FROM t WHERE a BETWEEN 20 AND 45;
+        INSERT INTO t SELECT a + 100, zeroblob(900) FROM t; CREATE TABLE u(x); INSERT INTO u SELECT b FROM t; DROP TABLE t;";
+
+    #[test]
+    fn rollback() {
+        let dir = Folder::new("rollback");
+        let mut undone = 0;
+        for page in [512, 1024, 4096, 65536] {
+            for setup in [
+                "PRAGMA synchronous = OFF",
+                "PRAGMA synchronous = FULL",
+                "PRAGMA synchronous = EXTRA; PRAGMA journal_mode = PERSIST",
+                "PRAGMA auto_vacuum = 2; PRAGMA journal_mode = TRUNCATE",
+            ] {
+                for (i, (db, journal)) in crashes(&dir.0, page, setup, CHANGES).iter().enumerate() {
+                    let what = format!("{page}, {setup}, {i}");
+                    undone += u32::from(same_rollback(&dir.0, &what, db, journal));
+                    // The file did not get as long as it should, or longer.
+                    for n in [0, 1, page / 2, page, db.len() / 2, db.len() - page, db.len() - 1] {
+                        same_rollback(&dir.0, &format!("{what}, {n} bytes"), &db[..n.min(db.len())], journal);
+                    }
+                    same_rollback(
+                        &dir.0,
+                        &format!("{what}, more"),
+                        &[&db[..], &vec![7; page * 5 / 2]].concat(),
+                        journal,
+                    );
+                }
+            }
+        }
+        assert!(undone > 40, "{undone}");
+        // A database that is new, and has nothing yet.
+        for setup in ["", "PRAGMA synchronous = OFF"] {
+            let (db, log) = (dir.0.join("new.db"), dir.0.join("new.db-journal"));
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute_batch(&format!("{setup}; PRAGMA cache_size = 1; BEGIN; CREATE TABLE t(a)")).unwrap();
+            c.execute_batch("INSERT INTO t VALUES (zeroblob(99999)), (2); CREATE TABLE u(a)").unwrap();
+            let (old, journal) = (std::fs::read(&db).unwrap(), std::fs::read(&log).unwrap());
+            drop(c);
+            assert!(!journal.is_empty());
+            same_rollback(&dir.0, "new", &old, &journal);
+            same_rollback(&dir.0, "new and empty", &[], &journal);
+            let _ = std::fs::remove_file(db);
+        }
+    }
+
+    /// The same with journals that are damaged, too: each field gets many values, and any byte any other.
+    #[test]
+    fn damaged_journals() {
+        let dir = Folder::new("journals");
+        let env = |name: &str, default: u64| std::env::var(name).map_or(default, |v| v.parse().unwrap());
+        let mut seed = env("FUZZ_SEED", 0) << 32 | 1;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (seed >> 33) as usize % n.max(1)
+        };
+        let mut undone = 0;
+        let mut total = 0;
+        for (page, setup) in [(512, "PRAGMA synchronous = OFF"), (1024, "PRAGMA synchronous = FULL")] {
+            let all = crashes(&dir.0, page, setup, CHANGES);
+            let (db, journal) = &all[3];
+            assert!(journal.len() > 5 * page && journal.starts_with(&JOURNAL));
+            let mut variants = vec![];
+            let fields = [8, 12, 16, 20, 24, 512, 512 + 4 + page];
+            for at in fields {
+                let old = be32(journal, at).unwrap();
+                let near = [old.wrapping_sub(1), old.wrapping_add(1), old * 2, old / 2, old | 1 << 31];
+                let any =
+                    [0, 1, 2, 3, 16, 31, 32, 48, 64, 256, 512, 513, 1024, 4096, 65535, 65536, 1 << 17, !0, !0 >> 1];
+                for v in near.into_iter().chain(any) {
+                    let mut j = journal.clone();
+                    j[at..at + 4].copy_from_slice(&v.to_be_bytes());
+                    variants.push((format!("{at} = {v}"), j));
+                }
+            }
+            for n in (0..40).chain(500..530).chain([0, 1, 3, 4, 5, 7, 8, 9].map(|i| 512 + 3 * (page + 8) + i)) {
+                variants.push((format!("{n} bytes"), journal[..n].to_vec()));
+                variants.push((format!("all but {n} bytes"), journal[..journal.len() - n].to_vec()));
+            }
+            for i in 0..env("FUZZ_ROUNDS", 400) {
+                let mut j = journal.clone();
+                for _ in 0..1 + random(3) {
+                    // Many of them where the numbers and checksums are.
+                    let record = 512 + random(j.len() / (page + 8)) * (page + 8);
+                    let at =
+                        [random(j.len()), random(28), record + random(4), record + 4 + page + random(4)][random(4)];
+                    let at = at.min(j.len() - 1);
+                    j[at] = random(256) as u8;
+                }
+                variants.push((format!("random {i}"), j));
+            }
+            for (what, j) in variants {
+                total += 1;
+                undone += u32::from(same_rollback(&dir.0, &format!("{page}: {what}"), db, &j));
+            }
+        }
+        println!("{undone} of {total} undone");
+        assert!(undone > total / 3 && undone < total, "{undone} of {total}");
+    }
+
+    /// A transaction in several databases is finished when the file that names all of them is gone.
+    #[test]
+    fn several_databases() {
+        let dir = Folder::new("several");
+        let (one, two) = (dir.0.join("one.db"), dir.0.join("two.db"));
+        let c = rusqlite::Connection::open(&one).unwrap();
+        c.execute("ATTACH ? AS two", [two.to_str().unwrap()]).unwrap();
+        c.execute_batch("CREATE TABLE t(a); CREATE TABLE two.u(a); PRAGMA cache_size = 1; INSERT INTO t VALUES (1)")
+            .unwrap();
+        c.execute_batch("BEGIN; UPDATE t SET a = 2; INSERT INTO t VALUES (zeroblob(99999)); INSERT INTO u VALUES (3)")
+            .unwrap();
+        let name = dir.0.join("one.db-mj0123AB9cd");
+        let (db, journal) = (std::fs::read(&one).unwrap(), std::fs::read(sibling(&one, "-journal")).unwrap());
+        drop(c);
+        // As SQLite writes it, in its own sector.
+        let with = |name: &[u8], sum: u32, len: u32, end: &[u8]| {
+            let mut j = journal.clone();
+            j.resize(j.len().next_multiple_of(512), 0);
+            j.extend(0x4000_1000u32.to_be_bytes());
+            j.extend(name);
+            j.extend(len.to_be_bytes());
+            j.extend(sum.to_be_bytes());
+            j.extend(end);
+            j
+        };
+        let sum = |b: &[u8]| b.iter().map(|b| u32::from(*b)).sum::<u32>();
+        let long = "x".repeat(600) + "-mj0123AB9cd";
+        let accent = dir.0.join("\u{e9}-mj0123AB9cd");
+        let mut seen = [0, 0];
+        for exists in [None, Some(&b""[..]), Some(b"names")] {
+            for n in [
+                name.to_str().unwrap(),
+                accent.to_str().unwrap(),
+                "missing-mj0123AB9cd",
+                "no-such-file",
+                &long,
+                "-mj0123AB9c",
+                "",
+            ] {
+                let _ = std::fs::remove_file(n);
+                if let Some(content) = exists.filter(|_| n.starts_with('/')) {
+                    std::fs::write(n, content).unwrap();
+                }
+                let (b, len) = (n.as_bytes(), n.len() as u32);
+                let signed = b.iter().fold(0u32, |s, b| s.wrapping_add_signed(i32::from(b.cast_signed())));
+                for (sum, len, end) in [
+                    (sum(b), len, &JOURNAL[..]),
+                    (signed, len, &JOURNAL),
+                    (sum(b) + 1, len, &JOURNAL),
+                    (sum(b), len + 1, &JOURNAL),
+                    (sum(b), u32::MAX, &JOURNAL),
+                    (sum(b), len, b"SQLiteDB"),
+                ] {
+                    let j = with(b, sum, len, end);
+                    let what = format!("{n:.30}, {exists:?}, {sum}, {len}, {end:?}");
+                    // It is deleted when the last journal that names it is.
+                    if let Some(content) = exists.filter(|_| n.starts_with('/')) {
+                        std::fs::write(n, content).unwrap();
+                    }
+                    seen[usize::from(same_rollback(&dir.0, &what, &db, &j))] += 1;
+                }
+            }
+        }
+        assert!(seen[0] >= 10 && seen[1] >= 10, "{seen:?}");
     }
 
     /// Whatever another program does to the database or its journal is noticed.
@@ -656,14 +1044,15 @@ mod tests {
         assert_eq!(other.run("COMMIT"), "");
         drop(copies);
 
-        // While someone writes a transaction, the database can be checked with the lock, but not without: the journal
-        // looks like that of a crashed program. Usually, SQLite completes its header later.
+        // While someone writes a transaction, the journal looks like that of a crashed program. Without the lock, it is
+        // undone. Usually, SQLite completes its header later.
         assert_eq!(other.run("PRAGMA synchronous = OFF"), "");
         assert_eq!(other.run("BEGIN IMMEDIATE"), "");
         assert_eq!(other.run("INSERT INTO t VALUES (3, 'z')"), "");
-        assert!(Db::open(&dir.db(), false).is_err_and(|e| e.contains("rollback journal")));
+        let db = Db::open(&dir.db(), false).unwrap().unwrap();
+        assert!(!db.changed() && db.rolled_back() && rows(&db) == 1);
         let db = Db::open(&dir.db(), true).unwrap().unwrap();
-        assert!(!db.changed() && rows(&db) == 1);
+        assert!(!db.changed() && !db.rolled_back() && rows(&db) == 1);
         // What remains of an unfinished transaction is another matter.
         let journal = std::fs::read(dir.0.join("a.db-journal")).unwrap();
         let mut copy = std::fs::read(dir.db()).unwrap();
@@ -674,7 +1063,8 @@ mod tests {
         let left = Folder::new("left");
         std::fs::write(left.db(), copy).unwrap();
         std::fs::write(left.0.join("a.db-journal"), journal).unwrap();
-        assert!(Db::open(&left.db(), true).is_err_and(|e| e.contains("rollback journal")));
+        let db = Db::open(&left.db(), true).unwrap().unwrap();
+        assert!(db.rolled_back() && rows(&db) == 1);
 
         assert_eq!(other.run("BEGIN EXCLUSIVE"), "");
         assert!(Db::open(&dir.db(), true).is_err_and(|e| e == "another program has locked the database"));
@@ -856,7 +1246,31 @@ mod tests {
         assert!(!db.changed() && rows(&db) == 2);
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    /// Nobody else may have the database open for writing, and nobody can open it like that during the check.
+    #[cfg(windows)]
+    #[test]
+    fn lock_on_windows() {
+        let dir = Folder::new("windows");
+        for mode in ["DELETE", "WAL"] {
+            let write = "INSERT INTO t VALUES (1)";
+            let c = rusqlite::Connection::open(dir.db()).unwrap();
+            c.execute_batch(&format!("PRAGMA journal_mode = {mode}; CREATE TABLE IF NOT EXISTS t(a)")).unwrap();
+            assert!(Db::open(&dir.db(), true).is_err_and(|e| e.starts_with("another program has the database open")));
+            drop(c);
+            let db = Db::open(&dir.db(), true).unwrap().unwrap();
+            let again = Db::open(&dir.db(), true).unwrap().unwrap();
+            for _ in 0..2 {
+                // SQLite can only read then.
+                let c = rusqlite::Connection::open(dir.db());
+                assert!(c.is_err() || c.is_ok_and(|c| c.execute_batch(write).is_err()), "{mode}");
+            }
+            assert!(!db.changed() && !again.changed());
+            drop((db, again));
+            rusqlite::Connection::open(dir.db()).unwrap().execute_batch(write).unwrap();
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
     #[test]
     fn no_lock() {
         let dir = Folder::new("none");

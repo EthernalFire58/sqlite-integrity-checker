@@ -17,8 +17,9 @@ Options:
                        full-text search or unknown functions; but not definitions that cannot be
                        read, or a file that is cut off, as those can be damage
   -l, --lock           lock the database like a reader of SQLite, so that it does not change during the
-                       check; others can still read, and write in WAL mode (Linux and macOS). If nobody
-                       has a database in WAL mode open, it can change, which is noticed
+                       check; others can still read, and write in WAL mode. If nobody has a database
+                       in WAL mode open, it can change, which is noticed. On Windows, no other program
+                       may have the database open, and others can only read it meanwhile
   -q, --quiet          print only problems; with -a, not the notes either
   -h, --help           show this help
   -V, --version        show the version

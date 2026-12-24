@@ -37,7 +37,7 @@ my.db: CORRUPT, 2 errors
 |---|---|
 | `-q`, `--quiet` | print only problems; with `-a`, not the notes either |
 | `-a`, `--accept-notes` | exit with 0 even if something could not be checked, such as full-text search or an unknown function. The notes say what; with `-q`, you will not see that, and damage in it goes unnoticed. This does not cover [what may be damage](#what-is-not-checked) |
-| `-l`, `--lock` | lock the database during the check, like a reader of SQLite (Linux and macOS); [one case](#use-lock) is not covered |
+| `-l`, `--lock` | lock the database during the check, like a reader of SQLite; [one case](#use-lock) is not covered, and on Windows, nobody else can have it open |
 | `-m N`, `--max-errors N` | errors to print per file (default: 100, at most 10,000) |
 | `-j N`, `--threads N` | number of threads (default: 4 per core, as some wait for the disk, up to 64, or 1 per core if that is more) |
 
@@ -61,6 +61,9 @@ be moved from it to the database. Without such a log, whoever wants to write has
 gets the message "database is locked". The check begins as soon as the lock is available, and gives up after 5 seconds.
 There is one gap: if nobody has a database in WAL mode open when the check begins, a program that opens it meanwhile can
 change it. The check notices that, says that there is no verdict, and ends with exit status 2.
+
+On Windows, `--lock` works in another way: it needs a database that no other program has open for writing, and until the check
+is over, others can only read it.
 
 Without `--lock`, changes are only noticed by the size, the time and the first bytes of the file, and the start of the
 log. The program says then that the result is not reliable. On some systems, two changes within a few milliseconds can
@@ -100,6 +103,8 @@ memory yet, the disk sets the pace.
 - R-Trees, which GeoPackage and other files with maps use as spatial indexes: all nodes, the boxes around them, and that
   no row is missing
 - `WITHOUT ROWID` tables, `NOCASE` and `RTRIM`, UTF-16, databases with a write-ahead log
+- What a crash left behind. If there is a rollback journal of an unfinished transaction, the check is about the database
+  after SQLite has undone it, but nothing is written. A note says so, as the file is only sound together with the journal.
 
 ## What is not checked
 
@@ -131,9 +136,8 @@ These may be a sign of damage, so `--accept-notes` does not accept them:
 - Expressions that SQLite refuses when it uses the table, such as `CHECK ((1, 2))`
 - A last page that is cut off in the middle, unless nothing uses it
 
-Refused: encrypted databases; files with a rollback journal of an unfinished transaction next to them, which SQLite has
-to roll back first; and files with a write-ahead log that does not fit: that of an empty file, which SQLite would delete,
-one with another page size, or one that is a symbolic link.
+Refused: encrypted databases, and files with a write-ahead log or a rollback journal that does not fit: that of an empty
+file, which SQLite would delete, one with another page size, or one that is a symbolic link.
 
 Indexes are compared by the sum of a 64-bit hash per row. That a difference goes unnoticed is possible in theory
 only, with odds of about 1 in 2<sup>64</sup>. The hash does not protect against someone who crafts a file to deceive
@@ -189,6 +193,9 @@ The latest of these tests changes each single bit of two small databases, 151,55
 these changes. So SQLite has to use each database that this program calls sound: read it, add rows, rename and drop tables,
 run `VACUUM`, and attach it to another database. If that fails because of the damage, the test fails. A normal run tries
 some of the bits, and `BIT_STEP=1` all of them.
+
+For databases that a crash left in the middle of a transaction, SQLite undoes it, and the result is compared with what
+this program saw before, byte by byte. That held for more than 90,000 rollback journals, most of them damaged.
 
 **5. Older versions of SQLite.** A value counts as certain only if every version gets the same.
 [`tests/versions/run.sh`](tests/versions/run.sh) computes almost a million expressions with nine older versions, from

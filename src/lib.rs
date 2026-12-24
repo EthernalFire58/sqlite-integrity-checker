@@ -88,8 +88,8 @@ pub struct Outcome {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Options {
     /// Take the locks of a reader of SQLite during the check, on Linux and macOS. Others can read, and write to a
-    /// write-ahead log. Anything else that writes has to wait. If the lock is not available within 5 seconds, that is
-    /// an error.
+    /// write-ahead log. Anything else that writes has to wait. On Windows, others can only read, and none may have the
+    /// database open for writing. If the lock is not available within 5 seconds, that is an error.
     pub lock: bool,
 }
 
@@ -123,7 +123,16 @@ fn check_here(path: &Path, options: Options) -> Result<Outcome, String> {
     let report = report::Report::default();
     let (stats, pages, changed) = match pager::Db::open(path, options.lock)? {
         None => (Stats::default(), 0, false),
-        Some(db) => (check::check(&db, &report), db.pages, db.changed()),
+        Some(db) => {
+            if db.rolled_back() {
+                report.note(
+                    "a transaction was not finished; this is about the database after SQLite has undone it with the \
+                     rollback journal next to it, so keep both files together"
+                        .into(),
+                );
+            }
+            (check::check(&db, &report), db.pages, db.changed())
+        }
     };
     let (incomplete, suspicious) = (report.is_incomplete(), report.is_suspicious());
     let (error_count, errors, notes) = report.finish();

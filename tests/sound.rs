@@ -128,11 +128,6 @@ fn unusable_files_are_refused() {
     .unwrap();
     assert!(check_file(&t.0).is_err());
     assert!(check_file(&std::env::temp_dir()).is_err());
-    let t = build("hot", schemas()[0].1, 3, 100);
-    let mut j = t.0.clone().into_os_string();
-    j.push("-journal");
-    std::fs::write(&j, [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7, 0, 0]).unwrap();
-    assert!(check_file(&t.0).err().unwrap().contains("journal"));
 }
 
 /// Databases over 1 GiB skip the page that holds the lock bytes. Slow: run with --ignored.

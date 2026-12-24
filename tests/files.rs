@@ -391,13 +391,16 @@ fn links() {
         for s in ["-wal", "-journal"] {
             let mut p = link.clone().into_os_string();
             p.push(s);
-            std::fs::write(p, [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]).unwrap();
+            std::fs::write(p, &crashed("")[1].1).unwrap();
         }
         assert_eq!(check_file(link).unwrap().stats.rows, 3);
     }
-    std::fs::write(path(&t, "-journal"), [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]).unwrap();
+    let (db, journal) = &crashed("PRAGMA synchronous = OFF")[1];
+    std::fs::remove_file(path(&t, "-wal")).unwrap();
+    std::fs::write(&t.0, db).unwrap();
+    std::fs::write(path(&t, "-journal"), journal).unwrap();
     for link in &links {
-        assert!(check_file(link).is_err_and(|e| e.contains("rollback journal")));
+        assert_eq!(check_file(link).unwrap().stats.rows, 500);
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -427,26 +430,115 @@ fn pipes() {
     assert!(check_file(&t.0).is_err_and(|e| e.contains("not a regular file")));
 }
 
+/// Copies of a database and its journal in the middle of a transaction, as if the power had failed.
+fn crashed(setup: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let t = Temp::new("crashed");
+    let c = Connection::open(&t.0).unwrap();
+    c.execute_batch(&format!(
+        "PRAGMA page_size = 512; {setup}; CREATE TABLE t(a PRIMARY KEY, b); CREATE INDEX i ON t(b);
+         WITH n(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM n WHERE x < 500) INSERT INTO t SELECT x, x * 7 % 501 FROM n;
+         PRAGMA cache_size = 2; BEGIN;"
+    ))
+    .unwrap();
+    let steps = [
+        "UPDATE t SET b = b + 1000 WHERE a % 3 = 0",
+        "DELETE FROM t WHERE a > 200",
+        "CREATE TABLE u AS SELECT * FROM t; CREATE INDEX k ON u(b, a)",
+        "DROP TABLE t; INSERT INTO u SELECT a, zeroblob(2000) FROM u",
+    ];
+    let copy = |sql: &&str| {
+        c.execute_batch(sql).unwrap();
+        (std::fs::read(&t.0).unwrap(), std::fs::read(path(&t, "-journal")).unwrap())
+    };
+    steps.iter().map(copy).collect()
+}
+
+/// Our verdict about a database with this journal, and then SQLite's, which changes both.
+fn with_journal(db: &[u8], journal: &[u8], log: Option<&[u8]>) -> (Result<bool, String>, bool) {
+    let t = Temp::new("journal");
+    std::fs::write(&t.0, db).unwrap();
+    std::fs::write(path(&t, "-journal"), journal).unwrap();
+    if let Some(log) = log {
+        std::fs::write(path(&t, "-wal"), log).unwrap();
+    }
+    let ours = check_file(&t.0);
+    assert!(std::fs::read(&t.0).unwrap() == db && std::fs::read(path(&t, "-journal")).unwrap() == journal);
+    if let Ok(o) = &ours {
+        assert!(!o.incomplete && !o.changed, "{:?}", o.notes);
+    }
+    (ours.map(|o| o.error_count == 0), sqlite_verdict(&t.0) == Ok(vec![]))
+}
+
+/// A database is checked as SQLite leaves it when it undoes an unfinished transaction.
+#[test]
+fn unfinished_transactions() {
+    let (mut without, mut damaged) = (0, 0);
+    for setup in ["PRAGMA synchronous = OFF", "PRAGMA synchronous = FULL", "PRAGMA auto_vacuum = 1"] {
+        for (i, (db, journal)) in crashed(setup).iter().enumerate() {
+            let what = format!("{setup}, {i}");
+            assert_eq!(with_journal(db, journal, None), (Ok(true), true), "{what}");
+            // The file alone is another matter.
+            let alone = with_journal(db, &[], None);
+            assert_eq!(alone.0, Ok(alone.1), "{what}, alone");
+            without += u32::from(!alone.1);
+            // Damage does not go away if it is in a page that the transaction did not change, or in the journal.
+            for at in (0..db.len()).step_by(1777) {
+                let mut b = db.clone();
+                b[at] ^= 0x55;
+                let (ours, theirs) = with_journal(&b, journal, None);
+                assert!(
+                    ours == Ok(theirs) || ours.is_err() && !theirs,
+                    "{what}, byte {at}: {ours:?}, SQLite: {theirs}"
+                );
+                damaged += u32::from(!theirs);
+            }
+            for at in (0..journal.len()).step_by(3001) {
+                let mut j = journal.clone();
+                j[at] ^= 0x55;
+                let (ours, theirs) = with_journal(db, &j, None);
+                assert!(
+                    ours == Ok(theirs) || ours.is_err() && !theirs,
+                    "{what}, journal {at}: {ours:?}, SQLite: {theirs}"
+                );
+                damaged += u32::from(!theirs);
+            }
+        }
+    }
+    println!("{without} damaged without the journal, {damaged} damaged");
+    assert!(without >= 6 && damaged > 20, "{without}, {damaged}");
+    // And with a write-ahead log on top of that.
+    let (_, new) = versions(512);
+    let log = log_of(&new, 512, false);
+    for (db, journal) in crashed("PRAGMA synchronous = OFF") {
+        assert_eq!(with_journal(&db, &journal, Some(&log)), (Ok(true), true));
+        let part = with_journal(&db, &journal, Some(&log[..32 + 536]));
+        assert_eq!(part.0, Ok(part.1));
+    }
+}
+
+/// Journals of finished transactions, and what is none.
 #[test]
 fn journals() {
-    let (old, _) = versions(512);
-    let t = Temp::new("journal");
-    std::fs::write(&t.0, &old).unwrap();
-    let magic = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
-    let refused = |journal: &[u8]| {
+    let (db, journal) = &crashed("PRAGMA synchronous = OFF")[1];
+    let undone = |journal: &[u8]| {
+        let t = Temp::new("undone");
+        std::fs::write(&t.0, db).unwrap();
         std::fs::write(path(&t, "-journal"), journal).unwrap();
-        check_file(&t.0).is_err_and(|e| e.contains("journal"))
+        check_file(&t.0).unwrap().notes.iter().any(|n| n.contains("keep both files together"))
     };
-    let full = [&magic[..], &[0; 600]].concat();
-    assert!(refused(&full) && refused(&magic));
+    assert!(undone(journal) && !undone(&[]) && !undone(&journal[..511]));
     for i in 0..8 {
-        assert!(!refused(&full[..i]), "{i} bytes");
-        let mut j = full.clone();
+        let mut j = journal.clone();
         j[i] ^= 1;
-        assert!(!refused(&j), "byte {i}");
+        assert!(!undone(&j), "byte {i}");
     }
     // What is left after a commit with journal_mode = PERSIST.
-    assert!(!refused(&[0; 600]));
+    assert!(!undone(&[&[0; 28], &journal[28..]].concat()));
+    // SQLite would delete a journal next to an empty file.
+    let t = Temp::new("empty");
+    std::fs::write(&t.0, []).unwrap();
+    std::fs::write(path(&t, "-journal"), journal).unwrap();
+    assert!(check_file(&t.0).is_err_and(|e| e.contains("make a copy")));
 }
 
 /// SQLite does not always write pages that nothing uses.
