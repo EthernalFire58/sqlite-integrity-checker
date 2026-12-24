@@ -228,7 +228,10 @@ fn fuzz_sql(shard: u64) {
             Ok(v) if v.is_empty() => {
                 accepted += 1;
                 unsure += u32::from(o.incomplete);
-                if o.error_count > 0 {
+                if !alarm && let Err(e) = trouble(&f.0) {
+                    problems.push(format!("SOUND, BUT {shard}/{i} ({name}): {e}\n    {changed:?}"));
+                }
+                if o.error_count > 0 && !broken_later(&f.0, &o.errors) {
                     problems.push(format!("FALSE ALARM {shard}/{i} ({name}): {:?}\n    {changed:?}", &o.errors[..1]));
                 }
             }

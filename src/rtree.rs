@@ -276,6 +276,11 @@ impl Tree<'_> {
         }
     }
 
+    /// SQLite never leaves such a node. Its check does not mind, but a new row that belongs there cannot be added.
+    fn nothing_below(&self, no: i64) {
+        self.error(|| format!("node {no} is above the leaves, but has no cells"));
+    }
+
     /// Checks what is below a page. `depth` counts from the leaves.
     fn page(&mut self, no: i64, depth: usize, parent: Option<&[(f64, f64)]>) {
         if !self.seen.insert(no) {
@@ -303,17 +308,21 @@ impl Tree<'_> {
             Some(Page::Leaf { cells, .. }) => {
                 if cells.n > 0 {
                     self.error(|| format!("{}{} does not have the nodes below node {no}", self.name, PARTS[1]));
+                } else {
+                    self.nothing_below(no);
                 }
                 return;
             }
             Some(Page::Whole(p)) => p,
         };
-        let cells = match self.shape.cells(&page) {
-            Ok(c) => c,
+        let mut cells = match self.shape.cells(&page) {
+            Ok(c) => c.peekable(),
             Err(e) => return self.error(|| format!("node {no} is {e}")),
         };
         if depth == 0 {
             self.leaves.insert(no);
+        } else if cells.peek().is_none() {
+            self.nothing_below(no);
         }
         for (i, c) in cells.enumerate() {
             let ends: Vec<_> = self.shape.ends(&c).collect();

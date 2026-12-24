@@ -149,10 +149,23 @@ fn usable(b: &[u8]) -> bool {
                 with.is_ok_and(|w| ids(&format!("SELECT id FROM r WHERE +{n} {limit}")).is_ok_and(|r| r == w))
             })
     });
+    // Rows can be added anywhere, and are found there.
+    c.execute_batch("BEGIN").unwrap();
+    let added = [-1e9, -990.0, -500.0, -3.0, 0.0, 9.0, 77.0, 500.0, 1490.0, 1e9].iter().enumerate().all(|(i, at)| {
+        let id = 1_000_000_007 + i as i64;
+        let ends = vec![at.to_string(); names.len()].join(", ");
+        c.execute(&format!("INSERT INTO r(id, {}) VALUES ({id}, {ends})", names.join(", ")), []).is_ok()
+            && ids(&format!("SELECT id FROM r WHERE c0 = {at} AND id = {id}")).is_ok_and(|r| r == [id])
+            && ids(&format!("SELECT id FROM r WHERE c0 = {at}")).is_ok_and(|r| r.contains(&id))
+    });
+    c.execute_batch("ROLLBACK").unwrap();
     searches
+        && added
         && ids("SELECT id FROM r").is_ok_and(|r| r == rows)
         && c.execute("DELETE FROM r", []).is_ok_and(|n| n == rows.len())
-        && ids("SELECT rowid FROM r_rowid UNION ALL SELECT nodeno FROM r_parent").is_ok_and(|r| r.is_empty())
+        // Without rows, there was nothing to delete, and empty leaves remain.
+        && (rows.is_empty()
+            || ids("SELECT rowid FROM r_rowid UNION ALL SELECT nodeno FROM r_parent").is_ok_and(|r| r.is_empty()))
 }
 
 /// The same verdict as SQLite's, or a better one.
@@ -395,7 +408,7 @@ fn many_columns() {
     }
 }
 
-/// Nodes without cells do no harm anywhere, except that nothing may be missing.
+/// Leaves without cells do no harm, but above the leaves, nothing can be added to such nodes.
 #[test]
 fn empty_nodes() {
     let b = tree("rtree", 2, "", 0, 1);
@@ -434,11 +447,10 @@ fn empty_nodes() {
             7,
         );
         single.push((format!("depth {depth}, {cell}, {rows}"), after(&b, &sql)));
-        assert_eq!(compare(&single[single.len() - 1..]), usize::from(fine), "{depth} {cell} {rows}");
+        assert_eq!(compare_trees(&single[single.len() - 1..]), usize::from(fine), "{depth} {cell} {rows}");
     }
-    let sound = compare(&variants);
-    // Every depth from 0 to 3, with as many levels or fewer.
-    assert_eq!(sound, 4 + 3 + 2 + 1);
+    // Every depth from 0 to 3, with as many levels.
+    assert_eq!(compare_trees(&variants), 4);
 }
 
 /// SQLite cannot read a node whose number is not positive. Its check notices that only for the first leaf, and only if

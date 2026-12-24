@@ -346,7 +346,17 @@ fn threads() {
     let [b, g] = [&bad, &good].map(|t| t.0.to_str().unwrap());
     let one = run(&["-j1", b]);
     for n in ["0", "2", "7", "64", "1000", "99999999"] {
-        let result = run(&["-j", n, b]);
+        let o = Command::new(env!("CARGO_BIN_EXE_sqlite-parcheck")).args(["-j", n, b]).output().unwrap();
+        let [out, err] = [o.stdout, o.stderr].map(|b| String::from_utf8(b).unwrap());
+        // Rust aborts if the last bit of memory is missing when a thread begins, which happens where it is limited.
+        let Some(code) = o.status.code() else {
+            assert!(
+                n.len() > 3 && out.is_empty() && err.contains("failed to allocate an alternative stack"),
+                "{n}: {err}"
+            );
+            continue;
+        };
+        let result = (code, out, err);
         // Where there is no memory for so many, it must say so.
         if n.len() > 3 && result.2.contains("cannot start") {
             assert_eq!((result.0, result.1.as_str()), (2, ""));

@@ -7,8 +7,8 @@ SQLite show that it fails later:
   deletes the table with all its rows, without a word.
 - **Changed names and types in the schema**, such as `T` for `t`. Everything seems to work until the table is dropped. Then
   the database cannot be opened any more.
-- **R-Trees** with nodes of the wrong size or number, which SQLite cannot read, or with coordinates that are not a number, with
-  which searches miss rows.
+- **R-Trees** with nodes of the wrong size or number, which SQLite cannot read, with coordinates that are not a number, with
+  which searches miss rows, or with a depth that is wrong, so that nothing can be added.
 - **A damaged or missing table `sqlite_sequence`**, without which nothing can be added to tables with `AUTOINCREMENT`.
 - **Surplus values in an index of a table `WITHOUT ROWID`**, with which `VACUUM` fails.
 

@@ -172,7 +172,7 @@ and none sound. It also reported 2,513 files that SQLite accepts, two thirds of 
 **3. Random databases.** Tables, indexes, constraints and data made up at random, sound and damaged. Also random SQL
 expressions, half of them broken: they must be accepted by both or by none, and have the same value in both. And R-Trees
 with changed bytes: in 120,000 of them, this program missed nothing that SQLite found. And whenever it called one sound,
-SQLite could really read all rows, find them by their coordinates, and delete them.
+SQLite could really read all rows, find them by their coordinates, delete them, and add others.
 
 **4. All combinations.** Chance rarely hits the one value that matters. So these tests leave nothing out within some
 limits: every value of each number in the page headers of a small database, of each byte at the start of a cell, and of
@@ -249,8 +249,8 @@ FUZZ_SEED=42 FUZZ_ROUNDS=20000 SCHEMA_ROUNDS=2000 EXPR_ROUNDS=500000 GRAMMAR_DEP
   index in the wrong order, and entries that equal the row only for the collation of the index, such as `ABC` for `abc`.
 - If one entry of an R-Tree is overwritten by a copy of another one in the same node, a row is lost, or many. SQLite only
   counts the entries and overlooks that. It also overlooks nodes of the wrong size, which it cannot read later. This
-  program reports both, and coordinates that are not a number, with which searches miss rows. The tests let SQLite use the
-  R-Tree to confirm it.
+  program reports both. It also reports coordinates that are not a number, with which searches miss rows, and nodes above
+  the leaves without anything below them, to which no row can be added. The tests let SQLite use the R-Tree to confirm it.
 - The same goes for changed names and types in the schema, such as `T` for `t` in the column `tbl_name`. SQLite's check
   does not mind. But when the table is dropped later, rows of the schema remain, and the database cannot be opened any
   more. If a definition does not begin with `CREATE` in capital letters, `VACUUM` leaves out the table, with all rows and

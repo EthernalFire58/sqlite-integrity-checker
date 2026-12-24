@@ -224,6 +224,8 @@ pub fn trouble(p: &Path) -> Result<(), String> {
     other
         .set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)
         .map_err(|e| e.to_string())?;
+    // A missing table for a foreign key would be an error before anything else.
+    other.execute_batch("PRAGMA foreign_keys = 0").map_err(|e| e.to_string())?;
     for name in list.iter().filter(|t| t.0 == "table").map(|t| quote(&t.1)) {
         let r = other.execute_batch(&format!("BEGIN; INSERT INTO {name} DEFAULT VALUES"));
         // A conflict may have ended it already.
