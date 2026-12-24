@@ -1,4 +1,5 @@
 name: Release
+# Does not start for a tag on a commit whose message has "[skip ci]".
 on:
   push:
     tags: ["v*"]
