@@ -115,11 +115,10 @@ impl Shape {
     /// The lower and upper ends. As numbers of 64 bits, both kinds are exact.
     fn ends<'a>(&self, c: &Cell<'a>) -> impl Iterator<Item = (f64, f64)> + use<'a> {
         let int = self.int;
-        let number = move |b: &[u8]| {
-            let b = b.try_into().unwrap_or_default();
+        let number = move |b: [u8; 4]| {
             if int { f64::from(i32::from_be_bytes(b)) } else { f64::from(f32::from_be_bytes(b)) }
         };
-        c.coords.chunks_exact(8).map(move |d| (number(&d[..4]), number(&d[4..])))
+        c.coords.as_chunks().0.iter().map(move |&[a, b, c, d, e, f, g, h]| (number([a, b, c, d]), number([e, f, g, h])))
     }
 }
 

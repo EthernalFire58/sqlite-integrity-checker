@@ -42,8 +42,8 @@ pub struct Db {
     start: Vec<u8>,
     /// Whether the locks of SQLite keep others from writing.
     locked: bool,
-    /// Holds the locks of the log.
-    _index: Option<File>,
+    /// The locks of the database and of the log.
+    _guards: [Option<lock::Guard>; 2],
     /// How many pages the header promises, if the file has fewer.
     pub promised: Option<u32>,
     /// The first page that was read, but is neither in the log nor completely in the file.
@@ -250,14 +250,12 @@ impl Db {
             return Err("not a regular file".into());
         }
         let file = File::open(path).map_err(|e| e.to_string())?;
-        // The locks last until the file of the index is closed.
+        let mut guard = None;
         let mut index = None;
         if locked {
-            lock::shared(&file)?;
-            if let Some(f) = open_sibling(path, "-shm")?
-                && let Some(i) = lock::log(&f, read_index)?
-            {
-                index = Some((f, i));
+            guard = Some(lock::shared(&file)?);
+            if let Some(f) = open_sibling(path, "-shm")? {
+                index = lock::log(f, read_index)?;
             }
             stamps = self::stamps(path);
         }
@@ -357,7 +355,7 @@ impl Db {
             stamps,
             start,
             locked,
-            _index: index.map(|(f, _)| f),
+            _guards: [guard, index.map(|(g, _)| g)],
             promised: (in_header > pages).then_some(in_header),
             missing: AtomicU32::new(u32::MAX),
             page_size,
@@ -614,6 +612,12 @@ mod tests {
         rows
     }
 
+    /// What a program that is just being started has of the locked files. It must not keep the locks.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn copies(db: &Db) -> [Option<File>; 2] {
+        db._guards.each_ref().map(|g| g.as_ref().map(|g| g.0.try_clone().unwrap()))
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn lock_without_log() {
@@ -639,11 +643,14 @@ mod tests {
         assert_eq!(other.run("COMMIT"), LOCKED);
         assert!(dir.0.join("a.db-journal").exists());
         assert!(!db.changed() && rows(&db) == 0);
+        let copies = copies(&db);
+        assert!(copies[0].is_some() && copies[1].is_none());
         drop(db);
         // It is waiting for its turn, so it comes first.
         let e = Db::open(&dir.db(), true).err().unwrap();
         assert_eq!(e, "another program has locked the database");
         assert_eq!(other.run("COMMIT"), "");
+        drop(copies);
 
         // While someone writes a transaction, the database can be checked with the lock, but not without: the journal
         // looks like that of a crashed program. Usually, SQLite completes its header later.
@@ -694,9 +701,12 @@ mod tests {
                 assert_eq!(rows(&db), before);
                 assert!(!db.changed());
             }
+            let copies = copies(&db);
+            assert_eq!(copies.iter().flatten().count(), if lock { 2 } else { 0 });
             drop(db);
             assert_eq!(other.run("PRAGMA wal_checkpoint(TRUNCATE)"), "0");
             assert_eq!(other.run("PRAGMA integrity_check"), "Text(\"ok\")");
+            drop(copies);
             changed
         })
     }
@@ -826,7 +836,7 @@ mod tests {
         other.0.wait().unwrap();
         assert!(dir.0.join("a.db-shm").exists() && dir.0.join("a.db-wal").exists());
         let db = Db::open(&dir.db(), true).unwrap().unwrap();
-        assert!(db._index.is_none());
+        assert!(db._guards[1].is_none());
         let mut other = Other::new(&dir.db());
         assert_eq!(other.run("INSERT INTO t VALUES (2, 'y')"), "");
         assert_eq!(rows(&db), 1);
@@ -834,7 +844,7 @@ mod tests {
         assert_eq!(other.run("SELECT count(*) FROM t"), "2");
         // While someone uses it, all others can leave and come again.
         let db = Db::open(&dir.db(), true).unwrap().unwrap();
-        assert!(db._index.is_some());
+        assert!(db._guards[1].is_some());
         drop(other);
         let mut other = Other::new(&dir.db());
         assert_eq!(other.run("INSERT INTO t VALUES (3, 'z')"), "");

@@ -5,7 +5,7 @@
 
 use std::fs::File;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-pub use system::{is_reserved, log, shared};
+pub use system::{Guard, is_reserved, log, shared};
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 mod system {
@@ -100,8 +100,20 @@ mod system {
         }
     }
 
-    /// Lets others read, but not write to the file, until it is closed.
-    pub fn shared(db: &File) -> Result<(), String> {
+    /// Ends all locks of the file when dropped. Closing the file is not enough: a program that is being started by
+    /// another thread has a copy of it for a moment, and with it the locks.
+    pub struct Guard(pub File);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // A length of 0 means all of the file. If it fails, the locks still end with the file.
+            let _ = unlock(&self.0, (0, 0));
+        }
+    }
+
+    /// Lets others read, but not write to the file, as long as the result exists.
+    pub fn shared(db: &File) -> Result<Guard, String> {
+        let guard = Guard(db.try_clone().map_err(|e| e.to_string())?);
         patiently(|| {
             // A writer that waits for its turn holds this one, so that no new readers come.
             if !read_lock(db, PENDING)? {
@@ -110,7 +122,8 @@ mod system {
             let ok = read_lock(db, SHARED)?;
             unlock(db, PENDING)?;
             Ok(ok.then_some(()))
-        })
+        })?;
+        Ok(guard)
     }
 
     /// Whether someone is writing a transaction, but not yet to the file, as [`shared`] prevents that.
@@ -118,11 +131,13 @@ mod system {
         Ok(holder(db, RESERVED)? != Holder::Nobody)
     }
 
-    /// Keeps the log as it is, though others can add to it, until its index is closed. `None` if nobody uses the log.
+    /// Keeps the log as it is, though others can add to it, as long as the result exists. `None` if nobody uses the log.
     /// Then this does nothing: the first one to come would have to clear the index, and must not find it locked.
     /// `read` gets what the index says, or `None` if someone still has to write it.
-    pub fn log<T>(index: &File, read: impl Fn(&File) -> Option<T>) -> Result<Option<T>, String> {
-        patiently(|| {
+    pub fn log<T>(index: File, read: impl Fn(&File) -> Option<T>) -> Result<Option<(Guard, T)>, String> {
+        let guard = Guard(index);
+        let index = &guard.0;
+        let found = patiently(|| {
             match holder(index, IN_USE)? {
                 Holder::Nobody => return Ok(Some(None)),
                 Holder::Writer => return Ok(None),
@@ -141,7 +156,8 @@ mod system {
             // Without the rest, this must not keep anyone from anything.
             [CHECKPOINT, READER, IN_USE].into_iter().try_for_each(|at| unlock(index, at))?;
             Ok(None)
-        })
+        })?;
+        Ok(found.map(|x| (guard, x)))
     }
 }
 
@@ -150,15 +166,17 @@ mod other {
     use super::File;
     const NO: &str = "locking is not supported on this system; run it without --lock while nobody uses the database";
 
-    pub fn shared(_: &File) -> Result<(), String> {
+    pub struct Guard;
+
+    pub fn shared(_: &File) -> Result<Guard, String> {
         Err(NO.into())
     }
     pub fn is_reserved(_: &File) -> Result<bool, String> {
         Err(NO.into())
     }
-    pub fn log<T>(_: &File, _: impl Fn(&File) -> Option<T>) -> Result<Option<T>, String> {
+    pub fn log<T>(_: File, _: impl Fn(&File) -> Option<T>) -> Result<Option<(Guard, T)>, String> {
         Err(NO.into())
     }
 }
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-pub use other::{is_reserved, log, shared};
+pub use other::{Guard, is_reserved, log, shared};

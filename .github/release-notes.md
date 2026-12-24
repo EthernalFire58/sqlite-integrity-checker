@@ -4,6 +4,8 @@ A new version of sqlite-parcheck, a fast, multi-core integrity checker for SQLit
   longer end with "incomplete" and exit status 2. The check also finds rows that SQLite's overlooks: those that a copy of
   another entry has overwritten.
 - For virtual tables of modules that SQLite does not have, the note no longer says that SQLite could check them.
+- `--lock` in programs that use this one as a library: the locks now end at once, even if another thread is just starting a
+  program. Until now, they could remain for a moment longer.
 
 Download the archive for your system, unpack it, and run `sqlite-parcheck my.db` in a terminal. Nothing needs to be
 installed, and your database is only read, never modified.
