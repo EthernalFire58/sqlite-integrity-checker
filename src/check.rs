@@ -10,9 +10,9 @@ use crate::hash::Hash;
 use crate::pager::{Db, PtrKind};
 use crate::query;
 use crate::report::Report;
-use crate::rtree;
 use crate::schema::{Default as ColDefault, Generated, Index, Key, KeyPart, Table, Virtual, virtual_table};
 use crate::value::{Coll, Encoding, Val, be32, schema_text, text_to_number};
+use crate::{fts5, rtree};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
@@ -703,7 +703,7 @@ impl Checker<'_> {
         let mut max_root = 1;
         // The kind and position of whatever can be read from or have triggers.
         let mut sources: HashMap<String, (&str, i64)> = HashMap::new();
-        let mut rtrees = vec![];
+        let (mut rtrees, mut texts) = (vec![], vec![]);
         // Two names of the schema itself are taken.
         let mut seen: HashSet<_> = ["sqlite_master", "sqlite_schema"].map(|n| (false, false, n.to_string())).into();
         for o in &objects {
@@ -736,6 +736,8 @@ impl Checker<'_> {
                         self.same(o, &v.name, &v.name);
                         if rtree::is_rtree(&v) {
                             rtrees.push((o, v));
+                        } else if v.module == "fts5" {
+                            texts.push((o, v));
                         } else {
                             self.report.virtual_table(&o.name, &v.module);
                         }
@@ -809,6 +811,7 @@ impl Checker<'_> {
             let part = |name: &str| groups.get(&lower(name)).and_then(|g| g.0);
             self.rtree(o, v, part, |name| triggered.contains(&lower(name)));
         });
+        texts.par_iter().for_each(|(o, v)| self.fts5(o, v, |name| groups.get(&lower(name)).and_then(|g| g.0)));
         self.pages(max_root);
         if let (None, Some(p)) = (self.db.promised, self.db.missing()) {
             // SQLite does the same, or reports an I/O error, depending on how it reads the page.
@@ -855,6 +858,31 @@ impl Checker<'_> {
         if let (Some(a), Some(b), Some(c)) = (self.root(a), self.root(b), self.root(c)) {
             rtree::check(self.db, self.report, &o.name, shape, [a, b, c]);
         }
+    }
+
+    fn fts5<'o>(&self, o: &Object, v: &Virtual, find: impl Fn(&str) -> Option<&'o Object>) {
+        let Some(shape) = fts5::shape(v) else { return self.report.not_understood(&o.name) };
+        let mut parts = [None; fts5::PARTS.len()];
+        for (i, end) in fts5::PARTS.iter().enumerate().filter(|(i, _)| shape.needs(*i)) {
+            let name = format!("{}{end}", v.name);
+            let Some(part) = find(&name) else {
+                self.report.error(|| format!("{}: there is no table {name}", o.name));
+                continue;
+            };
+            let table = part.sql.as_deref().and_then(|s| Table::parse(s, self.db.encoding, self.db.descending()));
+            if table.is_none_or(|t| !shape.suits(i, &t)) {
+                return self.report.not_understood(&o.name);
+            }
+            parts[i] = Some(part);
+        }
+        if (0..parts.len()).any(|i| shape.needs(i) && parts[i].is_none()) {
+            return;
+        }
+        let roots = parts.map(|p| p.and_then(|p| self.root(p)));
+        if !self.sound.load(Relaxed) {
+            return self.report.note(format!("{}: this index was not checked because of the errors above", o.name));
+        }
+        fts5::check(self.db, self.report, &o.name, &shape, roots);
     }
 
     fn root(&self, o: &Object) -> Option<u32> {

@@ -1598,7 +1598,7 @@ fn leading<'a>(v: Val<'a>, enc: Encoding) -> Result<Val<'a>, Unsure> {
 }
 
 /// The integer that a value counts as in bit operations.
-fn integer(v: Val, enc: Encoding) -> Result<i64, Unsure> {
+pub fn integer(v: Val, enc: Encoding) -> Result<i64, Unsure> {
     match v {
         Val::Int(i) => Ok(i),
         Val::Real(r) => Ok(r as i64),

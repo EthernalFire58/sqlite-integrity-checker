@@ -36,7 +36,7 @@ fn missing_rows(name: &str) -> Temp {
 fn verdicts() {
     let good = database("good", TABLE);
     let bad = missing_rows("bad");
-    let part = database("part", "CREATE VIRTUAL TABLE f USING fts5(x); INSERT INTO f VALUES ('word');");
+    let part = database("part", "CREATE VIRTUAL TABLE f USING fts4(x); INSERT INTO f VALUES ('word');");
     let [g, b, p] = [&good, &bad, &part].map(|t| t.0.to_str().unwrap());
 
     let (code, out, err) = run(&[g]);
@@ -89,7 +89,7 @@ fn verdicts() {
 fn accepted_notes() {
     let base = "PRAGMA writable_schema = ON; CREATE TABLE t(a); CREATE INDEX i ON t(a); CREATE VIEW v AS SELECT 1;
         CREATE TRIGGER r AFTER INSERT ON t BEGIN SELECT 1; END; INSERT INTO t VALUES (1);";
-    let fts = "CREATE VIRTUAL TABLE f USING fts5(x);";
+    let fts = "CREATE VIRTUAL TABLE f USING fts4(x);";
     let change = |name: &str, sql: &str| {
         let sql = sql.replace('\'', "''");
         format!("{base} {fts} UPDATE sqlite_schema SET sql = '{sql}' WHERE name = '{name}';")

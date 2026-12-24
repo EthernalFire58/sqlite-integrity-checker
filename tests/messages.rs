@@ -346,7 +346,7 @@ fn virtual_tables() {
         assert!(errors.is_empty() && incomplete && notes.contains("this virtual table was not checked"), "{notes}");
         assert!(notes.ends_with("that needs a program with the module m"), "{notes}");
     }
-    for module in ["fts3", "FTS4(a)", "fts5(a, b)"] {
+    for module in ["fts3", "FTS4(a)"] {
         assert!(with(module).2.ends_with("SQLite can do it with PRAGMA integrity_check('v')"), "{module}");
     }
     for bad in ["", "m(", "m(a", "m(a))", "m(a) b", "m(a 'b)", "m(a \"b)"] {

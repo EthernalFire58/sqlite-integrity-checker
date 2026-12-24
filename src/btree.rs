@@ -546,3 +546,75 @@ impl<V: Visit> Walk<'_, V> {
         }
     }
 }
+
+/// Looks up rows of a table that has been found to be sound. It keeps the pages on the way to the last one.
+pub struct Finder<'a> {
+    pub db: &'a Db,
+    pub root: u32,
+    path: Vec<(u32, Vec<u8>)>,
+}
+
+struct Nothing;
+
+impl Visit for Nothing {
+    type Acc = ();
+    fn start(&self) {}
+    fn row(&self, (): &mut (), _: i64, _: &[Val]) {}
+    fn merge(&self, (): &mut (), (): ()) {}
+}
+
+impl<'a> Finder<'a> {
+    pub fn new(db: &'a Db, root: u32) -> Finder<'a> {
+        Finder { db, root, path: vec![] }
+    }
+
+    /// Calls `f` with the values of this row, if there is one.
+    pub fn row<R>(&mut self, rowid: i64, f: impl FnOnce(&[Val]) -> R) -> Result<Option<R>, String> {
+        let u = self.db.usable;
+        let mut no = self.root;
+        for level in 0..MAX_DEPTH as usize {
+            if self.path.get(level).is_none_or(|p| p.0 != no) {
+                self.path.truncate(level);
+                let mut buf = vec![];
+                self.db.read(no, &mut buf)?;
+                self.path.push((no, buf));
+            }
+            let data = &self.path[level].1[..];
+            let hdr = if no == 1 { 100 } else { 0 };
+            let leaf = data[hdr] == 13;
+            let page = Page {
+                data,
+                leaf,
+                hdr,
+                cells: be16(data, hdr + 3).unwrap_or(0),
+                content: be16(data, hdr + 5).unwrap_or(0),
+            };
+            let id = |i| {
+                let mut at = page.cell(i, u)? + if leaf { 0 } else { 4 };
+                let skipped = if leaf { payload_length(data, &mut at).is_some() } else { true };
+                varint(data, &mut at).filter(|_| skipped).map(|v| v as i64).ok_or("invalid cell".to_string())
+            };
+            // The first cell whose number is not smaller.
+            let (mut from, mut to) = (0, page.cells);
+            while from < to {
+                let mid = (from + to) / 2;
+                if id(mid)? < rowid { from = mid + 1 } else { to = mid }
+            }
+            if !leaf {
+                let at = if from < page.cells { page.cell(from, u)? } else { hdr + 8 };
+                no = be32(data, at).unwrap_or(0);
+                continue;
+            }
+            if from == page.cells || id(from)? != rowid {
+                return Ok(None);
+            }
+            let quiet = Report::default();
+            let walk =
+                Walk { db: self.db, name: "", kind: Kind::Rowid, report: &quiet, visit: &Nothing, verify: false };
+            let mut rec = vec![];
+            walk.cell(no, data, page.cell(from, u)?, true, &mut rec)?;
+            return Ok(Some(f(&rec)));
+        }
+        Err(format!("b-tree depth exceeds {MAX_DEPTH}"))
+    }
+}

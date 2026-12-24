@@ -20,19 +20,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: cargo test --release
+        env:
+          # On Windows, this is the faster disk.
+          TMP: ${{ runner.temp }}
       # Databases over 1 GiB.
       - run: cargo test --release --test sound -- --ignored
-      # New random cases on every run; the seed is in the log.
-      - name: More fuzzing
-        shell: bash
-        env:
-          FUZZ_SEED: ${{ github.run_number }}
-          FUZZ_ROUNDS: 5000
-          SCHEMA_ROUNDS: 1000
-          EXPR_ROUNDS: 300000
-        run: |
-          cargo test --release --lib --test corrupt --test random_schema --test rtree -- --nocapture
-          BIT_STEP=11 cargo test --release --test schema every_bit -- --nocapture
       - name: Program
         shell: bash
         run: |
@@ -40,6 +32,29 @@ jobs:
           target/release/sqlite-parcheck --version
           python3 -c "import sqlite3; c = sqlite3.connect('demo.db'); c.execute('CREATE TABLE t(a, b UNIQUE)'); c.executemany('INSERT INTO t VALUES(?, ?)', ((i, str(i)) for i in range(200000))); c.commit()"
           target/release/sqlite-parcheck demo.db
+
+  # New random cases on every run; the seed is in the log.
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+      - name: More fuzzing
+        shell: bash
+        env:
+          TMP: ${{ runner.temp }}
+          FUZZ_SEED: ${{ github.run_number }}
+          FUZZ_ROUNDS: 5000
+          SCHEMA_ROUNDS: 1000
+          EXPR_ROUNDS: 300000
+          FTS_ROUNDS: 2000
+        run: |
+          cargo test --release --lib --test corrupt --test random_schema --test rtree --test fts5 -- --nocapture
+          BIT_STEP=11 cargo test --release --test schema every_bit -- --nocapture
 
   # The databases of SQLite's own test suite, and the same with random damage.
   sqlite-suite:

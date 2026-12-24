@@ -77,7 +77,7 @@ impl Report {
 
     pub fn virtual_table(&self, name: &str, module: &str) {
         let how = match module {
-            "fts3" | "fts4" | "fts5" => format!("SQLite can do it with PRAGMA integrity_check('{name}')"),
+            "fts3" | "fts4" => format!("SQLite can do it with PRAGMA integrity_check('{name}')"),
             _ => format!("that needs a program with the module {module}"),
         };
         self.unverified(format!("{name}: this virtual table was not checked, only the tables behind it; {how}"));

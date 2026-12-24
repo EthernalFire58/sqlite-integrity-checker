@@ -191,7 +191,10 @@ pub fn trouble(p: &Path) -> Result<(), String> {
     };
     // Without names that are not UTF-8, which cannot be used here.
     let mut list = c
-        .prepare("SELECT type, name, tbl_name, sql LIKE '%where%' FROM sqlite_schema WHERE type IN ('table', 'index')")
+        .prepare(
+            "SELECT type, name, tbl_name, sql LIKE '%where%' OR sql LIKE 'create%virtual%' FROM sqlite_schema
+             WHERE type IN ('table', 'index')",
+        )
         .map_err(|e| e.to_string())?;
     let list: Vec<(String, String, String, Option<bool>)> = list
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
@@ -209,7 +212,11 @@ pub fn trouble(p: &Path) -> Result<(), String> {
     let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     for (kind, name, table, partial) in &list {
         let table = quote(table);
-        let rows = run(&format!("SELECT * FROM {table} NOT INDEXED")).map_err(|e| e.1)?;
+        let rows = match run(&format!("SELECT * FROM {table} NOT INDEXED")) {
+            // A virtual table can need functions or other tables that are not there, or have nothing to read.
+            Err((Some(ErrorCode::Unknown), _)) if kind == "table" && *partial == Some(true) => continue,
+            r => r.map_err(|e| e.1)?,
+        };
         if kind == "index" && *partial != Some(true) {
             let n = run(&format!("SELECT 1 FROM {table} INDEXED BY {}", quote(name))).map_err(|e| e.1)?;
             if n != rows {
@@ -337,7 +344,8 @@ pub fn broken_later(p: &Path, errors: &[String]) -> bool {
     let rows = ["sqlite_sequence(name,seq), which is missing"];
     let rename = ["so that no table can be renamed"];
     let other = ["schema entry does not match its definition", "VACUUM would drop it"];
-    let known = [&encoding[..], &rows, &rename, &other].concat();
+    let words = ["has first words, but no entry in its table _idx"];
+    let known = [&encoding[..], &rows, &rename, &other, &words].concat();
     let attached = || {
         let c = Connection::open_in_memory().unwrap();
         // A database without tables has no encoding yet.
@@ -351,6 +359,17 @@ pub fn broken_later(p: &Path, errors: &[String]) -> bool {
         && (!any(&rows) || trouble(p).is_err_and(|e| e.starts_with("no row can be added")))
         && (!any(&rename) || what_breaks(p).iter().any(|e| e == "RENAME: no such column: name"))
         && (!any(&other) || !survives(p))
+        && (!any(&words) || !can_be_emptied(p))
+}
+
+/// Whether SQLite can delete everything in the full-text indexes with a content of their own.
+fn can_be_emptied(p: &Path) -> bool {
+    let c = Connection::open(p).unwrap();
+    let mut s =
+        c.prepare("SELECT name FROM sqlite_schema WHERE sql LIKE '%using fts5%' AND sql NOT LIKE '%content%'").unwrap();
+    let names: Vec<String> = s.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    let sql = |n: &String| format!("DELETE FROM \"{}\"", n.replace('"', "\"\""));
+    names.iter().all(|n| c.execute(&sql(n), []).is_ok())
 }
 
 pub fn schemas() -> Vec<(&'static str, &'static str)> {

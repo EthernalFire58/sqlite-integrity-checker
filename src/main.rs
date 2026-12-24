@@ -14,7 +14,7 @@ Options:
   -j, --threads N      number of threads (default: 4 per core up to 64, or 1 per core; at most 1000)
   -m, --max-errors N   errors to print per file (default: 100, at most 10,000)
   -a, --accept-notes   exit with 0 even if the notes list something that was not checked, such as
-                       full-text search or unknown functions; but not definitions that cannot be
+                       unknown functions or the contents of FTS4; but not definitions that cannot be
                        read, or a file that is cut off, as those can be damage
   -l, --lock           lock the database like a reader of SQLite, so that it does not change during the
                        check; others can still read, and write in WAL mode. If nobody has a database

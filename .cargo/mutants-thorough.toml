@@ -1,3 +1,3 @@
 # The second pass, for what the quick tests did not notice: more rounds, and the slower tests too.
 profile = "mutants"
-additional_cargo_args = ["--lib", "--test", "sound", "--test", "corrupt", "--test", "random_schema", "--test", "program", "--test", "schema", "--test", "messages", "--test", "files", "--test", "rtree", "--test", "pages"]
+additional_cargo_args = ["--lib", "--test", "sound", "--test", "corrupt", "--test", "random_schema", "--test", "program", "--test", "schema", "--test", "messages", "--test", "files", "--test", "rtree", "--test", "fts5", "--test", "pages"]

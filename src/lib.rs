@@ -3,6 +3,7 @@
 mod btree;
 mod check;
 mod expr;
+mod fts5;
 mod func;
 #[cfg(test)]
 mod grammar;
@@ -16,7 +17,9 @@ mod report;
 mod rtree;
 mod schema;
 mod sql;
+mod unicode;
 mod value;
+mod words;
 
 pub use check::Stats;
 pub use report::printable;

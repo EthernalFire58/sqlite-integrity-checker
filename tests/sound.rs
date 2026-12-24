@@ -19,7 +19,7 @@ fn every_schema() {
         for seed in 0..4 {
             let t = build(name, sql, seed * 1000 + 17, 1500);
             let notes = assert_sound(name, &t);
-            assert_eq!(!notes.is_empty(), name == "fts", "{name}: {notes:?}");
+            assert!(notes.is_empty(), "{name}: {notes:?}");
         }
     }
 }

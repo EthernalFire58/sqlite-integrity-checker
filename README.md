@@ -36,7 +36,7 @@ my.db: CORRUPT, 2 errors
 | Option | Meaning |
 |---|---|
 | `-q`, `--quiet` | print only problems; with `-a`, not the notes either |
-| `-a`, `--accept-notes` | exit with 0 even if something could not be checked, such as full-text search or an unknown function. The notes say what; with `-q`, you will not see that, and damage in it goes unnoticed. This does not cover [what may be damage](#what-is-not-checked) |
+| `-a`, `--accept-notes` | exit with 0 even if something could not be checked, such as an unknown function or the contents of FTS4. The notes say what; with `-q`, you will not see that, and damage in it goes unnoticed. This does not cover [what may be damage](#what-is-not-checked) |
 | `-l`, `--lock` | lock the database during the check, like a reader of SQLite; [one case](#use-lock) is not covered, and on Windows, nobody else can have it open |
 | `-m N`, `--max-errors N` | errors to print per file (default: 100, at most 10,000) |
 | `-j N`, `--threads N` | number of threads (default: 4 per core, as some wait for the disk, up to 64, or 1 per core if that is more) |
@@ -83,6 +83,7 @@ Measured on 4 cores, with the files already in memory. "Tuned" is SQLite with a 
 | 174 MB, `WITHOUT ROWID` table | 0.52 s | 0.16 s | 4.54 s | 3.82 s |
 | 88 MB, many small tables | 0.38 s | 0.11 s | 0.47 s | 0.46 s |
 | 510 MB, large blobs | 0.12 s | 0.05 s | 0.14 s | 0.06 s |
+| 600 MB, full-text search (FTS5) | 3.59 s | 0.94 s | 5.42 s | 5.14 s |
 
 These are medians of several runs. On this shared machine, the times varied by up to 30% from day to day.
 
@@ -102,6 +103,8 @@ memory yet, the disk sets the pace.
   exist that a view or a trigger uses is not looked at, as in SQLite: that is no damage, but what `DROP TABLE` leaves behind.
 - R-Trees, which GeoPackage and other files with maps use as spatial indexes: all nodes, the boxes around them, and that
   no row is missing
+- Full-text search with FTS5: that the index has every word of the text at its place, and nothing else, for all of SQLite's
+  tokenizers and options. If a table does not keep the text itself (`content=`), only the index is checked, as in SQLite.
 - `WITHOUT ROWID` tables, `NOCASE` and `RTRIM`, UTF-16, databases with a write-ahead log
 - What a crash left behind. If there is a rollback journal of an unfinished transaction, the check is about the database
   after SQLite has undone it, but nothing is written. A note says so, as the file is only sound together with the journal.
@@ -111,8 +114,10 @@ memory yet, the disk sets the pace.
 If any of this occurs in a database, the output has a `note:` that says so, and the exit status is 2. With
 `--accept-notes`, it is 0, except for the kinds in the second list.
 
-- The contents of full-text search (FTS) and of all other virtual tables except R-Trees. The ordinary tables behind them
-  are checked. For FTS, SQLite can check the rest quickly: `PRAGMA integrity_check('name_of_the_virtual_table')`.
+- The contents of virtual tables other than FTS5 and R-Trees, such as the older FTS3 and FTS4. The ordinary tables behind
+  them are checked. For FTS3 and FTS4, SQLite can check the rest: `PRAGMA integrity_check('name_of_the_virtual_table')`.
+- FTS5 with a tokenizer that an application defined, or with text that depends on the version of SQLite: some
+  floating-point numbers, and half a character in UTF-16
 - R-Trees whose own tables have triggers, which SQLite never creates
 - Values of expressions with functions other than `abs`, `coalesce`, `glob`, `hex`, `ifnull`, `iif`, `instr`, `json_extract`,
   `json_valid`, `length`, `like`, `likely`, `lower`, `ltrim`, `max`, `min`, `nullif`, `replace`, `round`, `rtrim`, `sign`, `substr`,
@@ -154,13 +159,13 @@ collection of damaged databases that its developers keep from fuzzing. Then it c
 
 | SQLite | sqlite-parcheck | Databases |
 |---|---|---|
-| damaged | damaged | 14,483 |
+| damaged | damaged | 14,574 |
 | damaged | refused, for example as "not a SQLite database" | 1,387 |
-| damaged | could not be checked completely | 1,213 |
-| sound | sound | 13,325 |
-| sound, but SQLite itself fails with it later | damaged | 8 |
-| sound | could not be checked completely | 86 |
-| sound | virtual tables not checked | 4,113 |
+| damaged | could not be checked completely | 1,122 |
+| sound | sound | 15,901 |
+| sound, but SQLite itself fails with it later | damaged | 9 |
+| sound | could not be checked completely | 87 |
+| sound | virtual tables not checked | 1,535 |
 | sound | an unused page, which SQLite's tests had set aside for locks | 37 |
 | | **Differ** | **0** |
 
@@ -177,6 +182,12 @@ and none sound. It also reported 2,513 files that SQLite accepts, two thirds of 
 expressions, half of them broken: they must be accepted by both or by none, and have the same value in both. And R-Trees
 with changed bytes: in 120,000 of them, this program missed nothing that SQLite found. And whenever it called one sound,
 SQLite could really read all rows, find them by their coordinates, delete them, and add others.
+
+Full-text indexes are made with random options and a random history of changes and merges, and then something in one of
+the five tables behind them is changed. In a run with 31,418 such files, both programs called 18,942 damaged and 11,613
+sound, and this one could not check 145 completely. Another 718 were damaged only for this program, and none only for
+SQLite. In 672 of the 718, SQLite then failed to find a word or to change the table. In the other 46, that did not happen,
+but a second look at the index, written separately for the test, confirms the damage.
 
 **4. All combinations.** Chance rarely hits the one value that matters. So these tests leave nothing out within some
 limits: every value of each number in the page headers of a small database, of each byte at the start of a cell, and of
@@ -263,6 +274,8 @@ FUZZ_SEED=42 FUZZ_ROUNDS=20000 SCHEMA_ROUNDS=2000 EXPR_ROUNDS=500000 GRAMMAR_DEP
   counts the entries and overlooks that. It also overlooks nodes of the wrong size, which it cannot read later. This
   program reports both. It also reports coordinates that are not a number, with which searches miss rows, and nodes above
   the leaves without anything below them, to which no row can be added. The tests let SQLite use the R-Tree to confirm it.
+- In an FTS5 index, SQLite's check overlooks some pages on which a search does not find the words, and damage in entries
+  that a newer part of the index replaces. The tests confirm it by searching for every word, also in each part alone.
 - The same goes for changed names and types in the schema, such as `T` for `t` in the column `tbl_name`. SQLite's check
   does not mind. But when the table is dropped later, rows of the schema remain, and the database cannot be opened any
   more. If a definition does not begin with `CREATE` in capital letters, `VACUUM` leaves out the table, with all rows and
