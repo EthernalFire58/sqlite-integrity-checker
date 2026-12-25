@@ -492,6 +492,37 @@ fn wrong_entries(p: &std::path::Path) -> bool {
     false
 }
 
+/// Whether a page ends right after the number of a row. SQLite always writes the length of its list to the same page (in
+/// `fts5FlushOneHash` and `fts5IndexMergeLevel`). If it is gone, SQLite reads a zero behind the page, and takes the
+/// row for one without words.
+fn cut_row(p: &std::path::Path) -> bool {
+    let c = Connection::open(p).unwrap();
+    let sql: String = c.query_row("SELECT lower(sql) FROM sqlite_schema WHERE name = 'f'", [], |r| r.get(0)).unwrap();
+    if sql.contains("none") {
+        return false;
+    }
+    let pages = "SELECT CAST(block AS BLOB) FROM f_data WHERE id > 1 << 37 AND id < 1 << 53 AND id >> 31 & 63 = 0";
+    let mut s = c.prepare(pages).unwrap();
+    let pages: Vec<Vec<u8>> = s.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    pages.iter().any(|page| {
+        let (mut at, end) =
+            (usize::from(page[0]) << 8 | usize::from(page[1]), usize::from(page[2]) << 8 | usize::from(page[3]));
+        // Only pages without a new word, as all rows follow each other there.
+        if at < 4 || end != page.len() {
+            return false;
+        }
+        while at < end {
+            let length = page[at..end].iter().take(9).take_while(|b| **b >= 0x80).count() + 1;
+            at += length.min(9);
+            if at >= end {
+                return true;
+            }
+            at += number(page, &mut at) / 2;
+        }
+        false
+    })
+}
+
 /// Whether a page with deleted rows is missing. SQLite reads it when it looks for a row that belongs there, or makes
 /// these pages anew because they are full.
 fn lost_list(p: &std::path::Path, errors: &[String]) -> bool {
@@ -529,12 +560,15 @@ fn compare(what: &str, b: &[u8], n: &mut Count) {
     let show = || format!("{what}\n  here: {:?}\n  SQLite: {theirs:?}", ours.as_ref().map(|o| (&o.errors, &o.notes)));
     match (&ours, theirs == Ok(vec![])) {
         (Ok(o), true) if o.error_count > 0 => {
-            let wrong = wrong_entries(&t.0) || lost_list(&t.0, &o.errors);
+            let wrong = wrong_entries(&t.0) || lost_list(&t.0, &o.errors) || cut_row(&t.0);
             // This changes the file.
             let rows: Vec<i64> = o.errors.iter().filter_map(|e| e.rsplit_once(" row ")?.1.parse().ok()).collect();
             if unusable(&t.0, &rows).is_some() {
                 n.better += 1;
             } else {
+                if let (false, Ok(dir)) = (wrong, std::env::var("FUZZ_KEEP")) {
+                    std::fs::write(format!("{dir}/fts5.db"), b).unwrap();
+                }
                 assert!(wrong, "{}", show());
                 n.hidden += 1;
             }

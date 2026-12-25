@@ -557,7 +557,7 @@ mod tests {
             let t = match r.below(5) {
                 0 => format!("{}", r.below(5_373_485)),
                 1 => format!("{}.{}", r.below(5_373_485), r.below(100_000)),
-                2 => format!("{}, 'unixepoch'", r.below(1 << 32) as i64 - r.below(1 << 33) as i64),
+                2 => format!("{}, 'unixepoch'", 4 * r.below(1 << 30) as i64 - 8 * r.below(1 << 30) as i64),
                 3 => format!("{}.{}, 'unixepoch'", r.below(1 << 31), r.below(1000)),
                 _ => {
                     let day = format!("{:04}-{:02}-{:02}", r.below(10_000), r.below(13), r.below(32));
