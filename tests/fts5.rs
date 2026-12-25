@@ -10,6 +10,11 @@ fn env(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+/// The tests of all combinations try only a part of them, unless there is time for more.
+fn step() -> usize {
+    if env("FTS_ROUNDS", 300) < 2000 { 5 } else { 1 }
+}
+
 /// Every option of FTS5 that changes what is stored.
 fn options(r: &mut Rng) -> String {
     let pick = |r: &mut Rng, list: &[&str]| list[r.below(list.len())].to_string();
@@ -321,7 +326,8 @@ fn unusable(p: &std::path::Path, rows: &[i64]) -> Option<String> {
 fn number(data: &[u8], at: &mut usize) -> usize {
     let mut n = 0;
     loop {
-        let b = data[*at];
+        // SQLite has zeros after the end.
+        let b = data.get(*at).copied().unwrap_or(0);
         *at += 1;
         n = n << 7 | usize::from(b & 0x7f);
         if b < 0x80 {
@@ -683,7 +689,335 @@ fn errors_name_the_rows() {
         let out = String::from_utf8_lossy(&program.stdout);
         assert!(program.status.code() == Some(code) && out.contains(" was not c"), "{tokenizer}: {out}");
     }
+    // Only so many rows are named.
+    for (n, last) in
+        [(100, " row "), (101, "the same goes for 1 other rows"), (250, "the same goes for 150 other rows")]
+    {
+        let rows = "WITH n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)";
+        let sql =
+            format!("CREATE VIRTUAL TABLE f USING fts5(a); {rows} INSERT INTO f(rowid, a) SELECT i, 'w' || i FROM n");
+        let o = make(&sql, &format!("UPDATE f_content SET c0 = c0 || 'x' WHERE id <= {n}"));
+        assert!(o.errors.len() == n.min(101) && o.errors.last().unwrap().contains(last), "{n}: {:?}", o.errors);
+    }
+    let o = make(sql, "UPDATE f_docsize SET sz = x'0301' WHERE id = 3");
+    let sizes = |o: &sqlite_parcheck::Outcome| {
+        o.errors.iter().any(|e| e == "f: the numbers of words do not suit the text of row 3") && o.errors.len() == 1
+    };
+    assert!(
+        sizes(&o) && o.notes.len() == 1 && o.notes[0].contains("VALUES('rebuild')"),
+        "{:?} {:?}",
+        o.errors,
+        o.notes
+    );
+    // There is nothing to make it from.
+    let damage = "UPDATE f_data SET block = substr(block, 1, 9) WHERE id > 1 << 37";
+    let o = make(&sql.replace("(a, b)", "(a, b, content='')"), damage);
+    assert!(o.error_count > 0 && o.notes.is_empty(), "{:?} {:?}", o.errors, o.notes);
+    // SQLite looks on the first page of a segment if nothing says where a word is.
+    let o = make(sql, "DELETE FROM f_idx");
+    assert!(o.errors.is_empty() && !o.incomplete, "{:?} {:?}", o.errors, o.notes);
+    // Numbers that newer versions of SQLite write differently.
+    for (number, unsure) in
+        [("1e300", true), ("1e-7", true), ("0.12345678901234567", true), ("0.5", false), ("0.0", false)]
+    {
+        let o = make(&format!("CREATE VIRTUAL TABLE f USING fts5(a); INSERT INTO f VALUES ({number})"), "");
+        assert!(o.incomplete == unsure && o.errors.is_empty(), "{number}: {:?} {:?}", o.errors, o.notes);
+    }
     // SQLite cannot check its own index then either, as it would read a column that does not exist.
     let o = make("CREATE VIRTUAL TABLE f USING fts5(a, content_rowid = k)", "");
     assert!(o.error_count == 1 && o.errors[0].contains("content_rowid=k"), "{:?}", o.errors);
+}
+
+/// SQLite keeps lists of deleted rows only for tables without text, where nothing shows whether they are read correctly.
+/// But it also uses them if such an index is put into a table with the text of the other rows.
+#[test]
+fn lists_of_deleted_rows() {
+    let rounds = env("FTS_ROUNDS", 300) / 3;
+    let all: Vec<(Count, usize)> = (0..rounds)
+        .into_par_iter()
+        .map(|i| {
+            let mut r = Rng(env("FUZZ_SEED", 1) << 32 | i);
+            let (one, two) = (Temp::new("lists1"), Temp::new("lists2"));
+            let c = Connection::open(&one.0).unwrap();
+            let pgsz = [32, 40, 64, 100, 500][r.below(5)];
+            c.execute_batch(&format!(
+                "CREATE VIRTUAL TABLE f USING fts5(a, content='', contentless_delete=1);
+                 INSERT INTO f(f, rank) VALUES ('pgsz', {pgsz}), ('automerge', 0); BEGIN"
+            ))
+            .unwrap();
+            // Rows whose numbers need 4 bytes or 8, and row 0, which has a place of its own.
+            let wide = r.below(3);
+            let mut rows = BTreeMap::new();
+            for n in 0..20 + r.below(300) {
+                let id = match r.below(4) {
+                    _ if n == 0 => 0,
+                    0 if wide > 0 => r.bits() as i64,
+                    1 if wide > 1 => (1 << 32) + r.below(9) as i64 - 4,
+                    _ => r.below(2000) as i64,
+                };
+                rows.entry(id).or_insert_with(|| format!("w{} x{}", r.below(9), r.below(200)));
+            }
+            for (id, words) in &rows {
+                c.execute("INSERT INTO f(rowid, a) VALUES (?, ?)", (id, words)).unwrap();
+                if r.below(60) == 0 {
+                    c.execute_batch("COMMIT; BEGIN").unwrap();
+                }
+            }
+            c.execute_batch("COMMIT; BEGIN").unwrap();
+            let most = 1 + r.below(10);
+            for id in rows.keys().copied().collect::<Vec<_>>() {
+                if r.below(10) < most {
+                    c.execute("DELETE FROM f WHERE rowid = ?", [id]).unwrap();
+                    rows.remove(&id);
+                }
+            }
+            c.execute_batch("COMMIT").unwrap();
+            drop(c);
+            let c = Connection::open(&two.0).unwrap();
+            c.execute_batch("CREATE VIRTUAL TABLE f USING fts5(a); BEGIN").unwrap();
+            for (id, words) in &rows {
+                c.execute("INSERT INTO f(rowid, a) VALUES (?, ?)", (id, words)).unwrap();
+            }
+            c.execute_batch("COMMIT").unwrap();
+            c.execute("ATTACH ? AS one", [one.0.to_str().unwrap()]).unwrap();
+            c.execute_batch(
+                "DELETE FROM main.f_data; INSERT INTO main.f_data SELECT * FROM one.f_data;
+                 DELETE FROM main.f_idx; INSERT INTO main.f_idx SELECT * FROM one.f_idx; DETACH one",
+            )
+            .unwrap();
+            let lists: Vec<(i64, Vec<u8>)> = c
+                .prepare("SELECT id, block FROM f_data WHERE id >= 1 << 53")
+                .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+                .unwrap();
+            drop(c);
+            let b = std::fs::read(&two.0).unwrap();
+            let what = format!("lists of deleted rows, round {i}, pgsz {pgsz}");
+            let mut n = Count::default();
+            compare(&what, &b, &mut n);
+            assert_eq!((n.sound, n.unsure), (1, 0), "{what}");
+            for _ in 0..if lists.is_empty() { 0 } else { 8 } {
+                let (id, mut page) = lists[r.below(lists.len())].clone();
+                // Mostly the entries, and the size of their numbers.
+                let at = if r.below(4) == 0 { r.below(8) } else { r.below(page.len()) };
+                let old = page[at];
+                page[at] = [0, 1, 4, 8, r.below(256) as u8][r.below(5)];
+                std::fs::write(&two.0, &b).unwrap();
+                let c = Connection::open(&two.0).unwrap();
+                c.execute("UPDATE f_data SET block = ? WHERE id = ?", (&page, id)).unwrap();
+                drop(c);
+                let what = format!("{what}: page {id}, byte {at} was {old} and is {}", page[at]);
+                compare(&what, &std::fs::read(&two.0).unwrap(), &mut n);
+            }
+            (n, lists.len())
+        })
+        .collect();
+    let lists: usize = all.iter().map(|a| a.1).sum();
+    let n = total(all.into_iter().map(|a| a.0).collect());
+    eprintln!("{lists} lists, {n:?}");
+    assert!(lists as u64 > rounds && n.damaged as u64 > rounds && n.sound as u64 > 2 * rounds, "{lists} lists, {n:?}");
+}
+
+/// All pairs of these parameters, alone and after a column: the same ones are accepted as by SQLite.
+#[test]
+fn all_definitions() {
+    let many = |n: usize| format!("prefix='{}'", (1..=n).map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
+    let (most, too_many) = (many(31), many(32));
+    let list = "a|A|b unindexed|b UnIndexed|b other|\"c\"\"d\"|\"c\"d\"|[e f]|[e]]f]|'g''h' unindexed|`i``j`|rank|rowid|f|\"f\"|''|é|1|-|a.b\
+        |prefix=1|prefix=12|prefix='12, 3'|prefix='1,'|prefix=',1'|prefix='1 , 2'|prefix='1,,2'|prefix=''|prefix='0'|prefix=999\
+        |prefix=1000|prefix='1 x'|prefix=\"2\"\"\"|prefix\
+        |tokenize=ascii|tokenize='ascii'|tokenize='''ascii'''|tokenize='''asc''''ii'''|tokenize=\"'ascii' 'tokenchars' '-'''\"\
+        |tokenize=\"ascii tokenchars 'x\"|tokenize=\"ascii tokenchars '-' \"|tokenize=\" ascii\"|tokenize='ascii -'|tokenize=''\
+        |tokenize=\"ascii separators 'a''b'\"|tokenize=\"ascii separators [a]\"|tokenize='ascii separators'|tokenize=porter\
+        |tokenize='trigram case_sensitive 1 remove_diacritics 1'|t=trigram|token=ascii\
+        |content=''|content=|content=f_content|c=''|co=''|cont=''|contentless_delete=1|contentless_delete=0|contentless_delete=2|contentless_d=1\
+        |contentless_unindexed=1|contentless_unindexed=0|contentless_u=''|content_rowid=rowid|content_rowid='ID'|content_rowid=_rowid_\
+        |content_=oid|columnsize=0|columnsize=1|columnsize=01|col=0|col = '0'|locale=1|locale=0|l=1|locale=x\
+        |detail=none|detail=|detail=n|detail=col|detail=FULL|detail=fullx|detail='c'|d=f|de = \"none\"|tokendata=1|tokendata=0|tokendata=9\
+        |unknown=1|\"detail\"=none|detail none|detail=none x|=1| ";
+    let mut list: Vec<&str> = list.split('|').collect();
+    list.extend([&most[..], &too_many]);
+    let all: Vec<bool> = (0..2 * list.len() * list.len())
+        .into_par_iter()
+        .step_by(step())
+        .filter_map(|i| {
+            let (x, y) = (list[i / 2 / list.len()], list[i / 2 % list.len()]);
+            let args = if i % 2 == 0 { format!("{x}, {y}") } else { format!("z, {x}, {y}") };
+            let sql = format!("CREATE VIRTUAL TABLE f USING fts5({args})");
+            let t = Temp::new("definition");
+            let c = Connection::open(&t.0).unwrap();
+            let accepted = c.execute_batch(&sql).is_ok();
+            if accepted {
+                let columns = column_names(&c).replace("c\"d", "c\"\"d");
+                let values = columns.split(", ").map(|_| "'one-two x'").collect::<Vec<_>>().join(", ");
+                // Without content of its own, everything has to be inserted.
+                c.execute_batch(&format!("INSERT INTO f(rowid, {columns}) VALUES (1, {values}), (2, {values})"))
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            } else {
+                // An index that is there, but with this definition.
+                c.execute_batch(
+                    "CREATE VIRTUAL TABLE f USING fts5(z); INSERT INTO f VALUES ('x'); PRAGMA writable_schema = 1",
+                )
+                .unwrap();
+                c.execute("UPDATE sqlite_schema SET sql = ? WHERE name = 'f'", [&sql]).unwrap();
+            }
+            drop(c);
+            let ours = sqlite_parcheck::check_file(&t.0).unwrap();
+            let theirs = sqlite_verdict(&t.0);
+            let text = || format!("{sql}: {:?} {:?}, SQLite: {theirs:?}", ours.errors, ours.notes);
+            if !accepted && sql.contains("asc''''ii") && theirs == Ok(vec![]) {
+                // An application may have a tokenizer with this name, and there is no text to compare.
+                assert!(ours.error_count == 0, "{}", text());
+            } else if !accepted {
+                assert!(ours.incomplete || ours.error_count > 0, "{}", text());
+            } else if theirs == Ok(vec![]) {
+                assert!(ours.error_count == 0 && !ours.incomplete, "{}", text());
+            } else {
+                assert!(ours.incomplete || ours.error_count > 0, "{}", text());
+            }
+            Some(accepted)
+        })
+        .collect();
+    let accepted = all.iter().filter(|a| **a).count();
+    eprintln!("{} definitions, {accepted} accepted by SQLite", all.len());
+    assert!(accepted > 4_000 / step() && all.len() - accepted > 10_000 / step());
+}
+
+/// Changes the numbers in the list of segments, one or two at a time.
+#[test]
+fn lists_of_segments() {
+    let varint = |n: usize| -> Vec<u8> {
+        let mut v = vec![n as u8 & 0x7f];
+        let mut n = n >> 7;
+        while n > 0 {
+            v.insert(0, 0x80 | n as u8 & 0x7f);
+            n >>= 7;
+        }
+        v
+    };
+    let mut total_of_all = vec![];
+    for options in ["", ", detail=none", ", content='', contentless_delete=1"] {
+        let t = Temp::new("segments");
+        let c = Connection::open(&t.0).unwrap();
+        c.execute_batch(&format!(
+            "CREATE VIRTUAL TABLE f USING fts5(a{options});
+             INSERT INTO f(f, rank) VALUES ('pgsz', 40), ('automerge', 0), ('crisismerge', 50)"
+        ))
+        .unwrap();
+        let add = |from: i64, to: i64| {
+            c.execute_batch("BEGIN").unwrap();
+            for i in from..to {
+                c.execute("INSERT INTO f(rowid, a) VALUES (?, ?)", (i, format!("w{} x{} y{i}", i % 3, i % 7))).unwrap();
+            }
+            c.execute_batch("COMMIT").unwrap();
+        };
+        (0..4).for_each(|i| add(i * 20, i * 20 + 20));
+        c.execute_batch("INSERT INTO f(f, rank) VALUES ('usermerge', 2), ('merge', 500)").unwrap();
+        (4..8).for_each(|i| add(i * 20, i * 20 + 5));
+        c.execute_batch("DELETE FROM f WHERE rowid IN (3, 21, 81, 82)").unwrap();
+        // Stops in the middle.
+        c.execute_batch("INSERT INTO f(f, rank) VALUES ('merge', 1)").unwrap();
+        (8..10).for_each(|i| add(i * 20, i * 20 + 2));
+        let old: Vec<u8> = c.query_row("SELECT block FROM f_data WHERE id = 10", [], |r| r.get(0)).unwrap();
+        drop(c);
+        let b = std::fs::read(&t.0).unwrap();
+        let start = if old[4..].starts_with(&[0xff, 0, 0, 1]) { 8 } else { 4 };
+        let (mut at, mut numbers) = (start, vec![]);
+        while at < old.len() {
+            numbers.push(number(&old, &mut at));
+        }
+        let mut changes: Vec<Vec<(usize, usize)>> = vec![vec![]];
+        for i in 0..numbers.len() {
+            let n = numbers[i];
+            for new in [
+                0,
+                1,
+                2,
+                n + 1,
+                n.wrapping_sub(1),
+                n + 2,
+                127,
+                128,
+                1999,
+                2000,
+                2001,
+                65535,
+                65536,
+                0x7fff_ffff,
+                0xffff_ffff,
+            ] {
+                changes.push(vec![(i, new & 0xffff_ffff)]);
+            }
+            for (j, old) in numbers.iter().enumerate().take(i) {
+                for x in [0, n + 1, n.wrapping_sub(1)] {
+                    for y in [0, old + 1, old.wrapping_sub(1)] {
+                        changes.push(vec![(i, x & 0xffff_ffff), (j, y & 0xffff_ffff)]);
+                    }
+                }
+            }
+        }
+        let all: Vec<Count> = changes
+            .par_iter()
+            .enumerate()
+            .filter(|(i, change)| change.len() < 2 || i % step() == 0)
+            .map(|(_, change)| {
+                let mut new = numbers.clone();
+                change.iter().for_each(|(i, n)| new[*i] = *n);
+                let record: Vec<u8> = [old[..start].to_vec(), new.iter().flat_map(|n| varint(*n)).collect()].concat();
+                let t = Temp::new("segments");
+                std::fs::write(&t.0, &b).unwrap();
+                let c = Connection::open(&t.0).unwrap();
+                c.execute("UPDATE f_data SET block = ? WHERE id = 10", [&record]).unwrap();
+                drop(c);
+                let mut n = Count::default();
+                compare(&format!("{options}: {numbers:?} {change:?}"), &std::fs::read(&t.0).unwrap(), &mut n);
+                n
+            })
+            .collect();
+        eprintln!("{options}: {numbers:?}: {} changes", all.len());
+        total_of_all.extend(all);
+    }
+    let n = total(total_of_all);
+    eprintln!("{n:?}");
+    assert!(n.damaged > 1_000 && n.sound > 3, "{n:?}");
+}
+
+/// The same few rows again and again, often in one transaction. What is deleted before it is written leaves marks.
+#[test]
+fn rows_written_again() {
+    let n: Vec<Count> = (0..env("FTS_ROUNDS", 300) * 2)
+        .into_par_iter()
+        .map(|i| {
+            let mut r = Rng(env("FUZZ_SEED", 1) << 32 | i);
+            let t = Temp::new("again");
+            let c = Connection::open(&t.0).unwrap();
+            let detail = ["none", "columns", "full"][r.below(3)];
+            let pgsz = [32, 50, 1000][r.below(3)];
+            c.execute_batch(&format!(
+                "CREATE VIRTUAL TABLE f USING fts5(a, b, detail={detail});
+                 INSERT INTO f(f, rank) VALUES ('pgsz', {pgsz}), ('secure-delete', {}); BEGIN",
+                r.below(2)
+            ))
+            .unwrap();
+            for _ in 0..r.below(150) {
+                let id = r.below(5) as i64 - 1;
+                match r.below(12) {
+                    0 => c.execute_batch("COMMIT; BEGIN").unwrap(),
+                    1..5 => _ = c.execute("DELETE FROM f WHERE rowid = ?", [id]).unwrap(),
+                    _ => {
+                        let words = (["", "x", "x y", "y x x"][r.below(4)], ["", "x", "z"][r.below(3)]);
+                        c.execute("INSERT OR REPLACE INTO f(rowid, a, b) VALUES (?, ?, ?)", (id, words.0, words.1))
+                            .unwrap();
+                    }
+                }
+            }
+            c.execute_batch("COMMIT").unwrap();
+            drop(c);
+            let mut n = Count::default();
+            let what = format!("rows written again, round {i}, {detail}, pgsz {pgsz}");
+            compare(&what, &std::fs::read(&t.0).unwrap(), &mut n);
+            assert_eq!(n.sound, 1, "{what}");
+            n
+        })
+        .collect();
+    assert!(!n.is_empty());
 }

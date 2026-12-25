@@ -253,7 +253,6 @@ pub fn shape(v: &Virtual) -> Option<Shape> {
     let tokenize = tokenize.unwrap_or_default();
     s.early = tokenize.first().is_some_and(|t| t.eq_ignore_ascii_case(b"trigram"));
     s.words = Words::new(&tokenize);
-    // Without any text to split, SQLite does not mind that.
     fits.then_some(s)
 }
 
@@ -1314,10 +1313,13 @@ impl Check<'_> {
     }
 
     fn run(&self) -> Result<(), String> {
-        const REFUSED: &str = "SQLite refuses the options of its tokenizer";
-        if self.shape.early && matches!(self.shape.words, Err(Refused::BadOptions)) {
-            self.report.suspicious(format!("{}: this index was not checked, as {REFUSED}", self.name));
-            return Ok(());
+        if matches!(self.shape.words, Err(Refused::BadOptions)) {
+            // Nobody can use this table, but SQLite's check may not mind if there is no text to split.
+            let msg = "this index was not checked completely, as SQLite refuses the options of its tokenizer";
+            self.report.suspicious(format!("{}: {msg}", self.name));
+            if self.shape.early {
+                return Ok(());
+            }
         }
         let version = self.version();
         let Some(version) = version else {
@@ -1397,11 +1399,9 @@ impl Check<'_> {
         if texts.some
             && let Err(e) = &self.shape.words
         {
-            let msg = |why: &str| format!("{}: the text was not compared with the index, as {why}", self.name);
-            match e {
-                Refused::Unknown(n) => self.report.unverified(msg(&format!("SQLite does not have its tokenizer {n}"))),
-                // Nobody can use this table.
-                Refused::BadOptions => self.report.suspicious(msg(REFUSED)),
+            if let Refused::Unknown(n) = e {
+                let why = format!("SQLite does not have its tokenizer {n}");
+                self.report.unverified(format!("{}: the text was not compared with the index, as {why}", self.name));
             }
             return Ok(());
         }

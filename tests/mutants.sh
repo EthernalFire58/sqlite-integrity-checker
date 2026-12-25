@@ -27,7 +27,7 @@ sort -u $out/missed.txt > $out/again.txt
 if [ -s $out/again.txt ]; then
   # Everything else counts as done.
   cargo mutants --list | sort -u | comm -23 - $out/again.txt > $out/mutants.out/previously_caught.txt
-  FUZZ_ROUNDS=5000 SCHEMA_ROUNDS=400 EXPR_ROUNDS=100000 \
+  FUZZ_ROUNDS=5000 SCHEMA_ROUNDS=400 EXPR_ROUNDS=100000 FTS_ROUNDS=2000 \
     run -j2 --timeout 1200 --iterate --config .cargo/mutants-thorough.toml
   cat $out/mutants.out/{caught,missed,timeout}.txt | sort -u | cmp - $out/again.txt
   cat $out/mutants.out/caught.txt >> $out/caught.txt

@@ -162,9 +162,9 @@ collection of damaged databases that its developers keep from fuzzing. Then it c
 | damaged | damaged | 14,574 |
 | damaged | refused, for example as "not a SQLite database" | 1,387 |
 | damaged | could not be checked completely | 1,122 |
-| sound | sound | 15,901 |
+| sound | sound | 15,900 |
 | sound, but SQLite itself fails with it later | damaged | 9 |
-| sound | could not be checked completely | 87 |
+| sound | could not be checked completely | 88 |
 | sound | virtual tables not checked | 1,535 |
 | sound | an unused page, which SQLite's tests had set aside for locks | 37 |
 | | **Differ** | **0** |
@@ -189,6 +189,7 @@ sound, and this one could not check 145 completely. Another 733 were damaged onl
 SQLite, whose check compares a weak checksum of the words. For 693 of the 733, SQLite itself proves the damage: it does
 not find a word, cannot change the table, makes another index from the same text, or its check fails too once one of the
 rows named here is deleted. For the other 40, a second look at the index, written separately for the test, confirms it.
+Other tests compare 18,818 definitions of such tables, and 34,551 changes of the numbers in the list of an index's parts.
 
 **4. All combinations.** Chance rarely hits the one value that matters. So these tests leave nothing out within some
 limits: every value of each number in the page headers of a small database, of each byte at the start of a cell, and of
