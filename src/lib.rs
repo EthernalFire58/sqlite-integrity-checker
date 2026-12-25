@@ -2,13 +2,16 @@
 
 mod btree;
 mod check;
+mod date;
 mod expr;
+mod fts3;
 mod fts5;
 mod func;
 #[cfg(test)]
 mod grammar;
 mod hash;
 mod json;
+mod keys;
 mod like;
 mod lock;
 mod pager;
@@ -76,6 +79,8 @@ pub struct Outcome {
     /// Sorted; at most 10,000 are kept.
     pub errors: Vec<String>,
     pub error_count: u64,
+    /// How many of the errors are only about foreign keys.
+    pub foreign_keys: u64,
     /// What could not be verified, and other remarks.
     pub notes: Vec<String>,
     /// Something could not be verified, so finding no errors does not mean there are none.
@@ -94,6 +99,8 @@ pub struct Options {
     /// write-ahead log. Anything else that writes has to wait. On Windows, others can only read, and none may have the
     /// database open for writing. If the lock is not available within 5 seconds, that is an error.
     pub lock: bool,
+    /// Also look for rows whose foreign keys refer to missing rows, like `PRAGMA foreign_key_check`.
+    pub foreign_keys: bool,
 }
 
 /// Checks one database. `Err` means it could not be checked at all.
@@ -134,10 +141,11 @@ fn check_here(path: &Path, options: Options) -> Result<Outcome, String> {
                         .into(),
                 );
             }
-            (check::check(&db, &report), db.pages, db.changed())
+            (check::check(&db, &report, options.foreign_keys), db.pages, db.changed())
         }
     };
     let (incomplete, suspicious) = (report.is_incomplete(), report.is_suspicious());
+    let foreign_keys = report.foreign_keys();
     let (error_count, errors, notes) = report.finish();
-    Ok(Outcome { errors, error_count, notes, incomplete, suspicious, stats, pages, changed })
+    Ok(Outcome { errors, error_count, foreign_keys, notes, incomplete, suspicious, stats, pages, changed })
 }

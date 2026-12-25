@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tests of the tests: breaks the program in some 2,900 ways, one at a time. What the quick tests do
+# Tests of the tests: breaks the program in some 3,500 ways, one at a time. What the quick tests do
 # not notice is tried again with more thorough ones. Needs cargo-mutants 27.
 # Usage: tests/mutants.sh [SHARD/SHARDS]; the results are in target/mutants.
 set -euo pipefail

@@ -53,7 +53,8 @@ jobs:
           EXPR_ROUNDS: 300000
           FTS_ROUNDS: 2000
         run: |
-          cargo test --release --lib --test corrupt --test random_schema --test rtree --test fts5 -- --nocapture
+          cargo test --release --lib --test corrupt --test random_schema --test rtree --test fts5 --test fts3 --test geopoly \
+            --test foreign_keys -- --nocapture
           BIT_STEP=11 cargo test --release --test schema every_bit -- --nocapture
 
   # The databases of SQLite's own test suite, and the same with random damage.

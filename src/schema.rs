@@ -72,6 +72,14 @@ pub struct Constraint {
     conflict: Option<usize>,
 }
 
+/// `from` refers to `to` in `table`, or to its primary key.
+#[derive(Debug)]
+pub struct Foreign {
+    pub from: Vec<usize>,
+    pub table: String,
+    pub to: Option<Vec<String>>,
+}
+
 #[derive(Debug)]
 pub struct Table {
     pub name: String,
@@ -84,6 +92,7 @@ pub struct Table {
     /// UNIQUE and PRIMARY KEY constraints, in the order that numbers the automatic indexes.
     pub constraints: Vec<Constraint>,
     pub checks: Vec<Expr>,
+    pub foreign: Vec<Foreign>,
     /// Every function used in the definition that SQLite does not have.
     pub unknown_functions: Vec<String>,
 }
@@ -168,10 +177,10 @@ pub fn names(c: &mut Cur) -> Option<Vec<String>> {
     }
 }
 
-/// What follows REFERENCES. Returns the number of columns named.
-fn references(c: &mut Cur) -> Option<Option<usize>> {
-    c.name()?;
-    let cols = if c.at_sym("(") { Some(names(c)?.len()) } else { None };
+/// What follows REFERENCES, for as many columns as there are in `from`.
+fn references(c: &mut Cur, from: Vec<usize>) -> Option<Foreign> {
+    let table = c.name()?.to_string();
+    let to = if c.at_sym("(") { Some(names(c)?) } else { None };
     loop {
         if c.kw("on") {
             c.one_of(&["delete", "update", "insert"])?;
@@ -185,7 +194,7 @@ fn references(c: &mut Cur) -> Option<Option<usize>> {
         } else if c.kw("match") {
             c.name()?;
         } else {
-            return Some(cols);
+            return to.as_ref().is_none_or(|t| t.len() == from.len()).then_some(Foreign { from, table, to });
         }
     }
 }
@@ -246,6 +255,7 @@ struct Builder {
     cols: Vec<Column>,
     raw: Vec<RawConstraint>,
     checks: Vec<Ast>,
+    foreign: Vec<Foreign>,
     generated: Vec<(usize, Ast)>,
     rowid_alias: Option<usize>,
     alias_desc: bool,
@@ -260,6 +270,7 @@ impl Builder {
             cols: vec![],
             raw: vec![],
             checks: vec![],
+            foreign: vec![],
             generated: vec![],
             rowid_alias: None,
             alias_desc: false,
@@ -357,7 +368,7 @@ impl Builder {
             } else if c.kw("collate") {
                 self.cols[index].coll = Coll::from_name(c.next()?.plain_name()?);
             } else if c.kw("references") {
-                references(c)?.is_none_or(|n| n == 1).then_some(())?;
+                self.foreign.push(references(c, vec![index])?);
             } else if c.at("generated") || c.at("as") {
                 if c.kw("generated") {
                     c.need(&["always"])?;
@@ -417,11 +428,9 @@ impl Builder {
             c.need(&["key"])?;
             let from = names(c)?;
             c.need(&["references"])?;
-            let to = references(c)?;
+            let from = from.iter().map(|n| self.col(n)).collect::<Option<_>>()?;
+            self.foreign.push(references(c, from)?);
             deferrable(c)?;
-            if to.is_some_and(|n| n != from.len()) || from.iter().any(|n| self.col(n).is_none()) {
-                return None;
-            }
         } else {
             return None;
         }
@@ -554,6 +563,7 @@ impl Table {
             strict,
             constraints: vec![],
             checks: vec![],
+            foreign: b.foreign,
             unknown_functions: vec![],
         };
         let mut raw = b.raw;

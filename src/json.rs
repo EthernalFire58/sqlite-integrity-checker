@@ -187,6 +187,27 @@ pub fn valid(s: &str) -> Option<&str> {
     (t.at == s.len()).then_some(value)
 }
 
+/// What `json_type()` says about a value from [`valid`].
+pub fn kind(v: &str) -> &'static str {
+    match v.as_bytes().first() {
+        Some(b'{') => "object",
+        Some(b'[') => "array",
+        Some(b'"') => "text",
+        Some(b't') => "true",
+        Some(b'f') => "false",
+        Some(b'n') => "null",
+        _ if v.contains(['.', 'e', 'E']) => "real",
+        _ => "integer",
+    }
+}
+
+/// How many elements an array from [`valid`] has; 0 for anything else.
+pub fn elements(v: &str) -> usize {
+    let mut n = 0;
+    let _ = Text { s: v, at: 0 }.elements(0, |_| n += 1);
+    n
+}
+
 /// The value at the end of the path, inside a value from [`valid`]. `None` if it is not certain, `Some(None)` if
 /// there is nothing.
 pub fn find<'a>(mut value: &'a str, path: &[Step]) -> Option<Option<&'a str>> {

@@ -5,7 +5,7 @@ use common::*;
 use rayon::prelude::*;
 use rusqlite::Connection;
 use sqlite_parcheck::check_file;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -36,10 +36,42 @@ fn compare(name: &str, path: &Path, bytes: &[u8]) -> Result<&'static str, String
             Ok("sound, here: virtual tables not checked")
         }
         Ok(o) if sound && o.error_count == 0 => Ok("sound, here: could not be checked completely"),
+        Ok(o) if sound && damaged_words(path, &o.errors) => Ok("sound, but a full-text search does not work"),
+        // SQLite does not use these parts now. Those who made the files say in their names that they are damaged.
+        Ok(o)
+            if sound
+                && ["fts3corrupt", "fts3fuzz"].iter().any(|n| name.contains(n))
+                && of_old_index(path, &o.errors) =>
+        {
+            Ok("sound, but an index was damaged on purpose")
+        }
         Ok(o) if sound && broken_later(path, &o.errors) => Ok("sound, but it breaks later"),
         Ok(o) if sound && moved_lock_page(bytes, &o.errors) => Ok("sound, but with a lock page elsewhere"),
         o => Err(format!("{name}\n  here: {:?}\n  SQLite: {theirs:?}", o.map(|o| (o.errors, o.notes)))),
     }
+}
+
+/// The FTS3 and FTS4 tables that all of these errors are about.
+fn old_indexes(path: &Path, errors: &[String]) -> Option<BTreeSet<String>> {
+    let c = Connection::open(path).unwrap();
+    let is = "SELECT count(*) FROM sqlite_schema WHERE name = ? AND lower(sql) LIKE 'create virtual table%using fts_%'
+              AND lower(sql) NOT LIKE '%using fts5%'";
+    let mut is = c.prepare(is).unwrap();
+    let mut name = |e: &String| {
+        let name = e.split_once(": ")?.0;
+        let simple = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        (simple && is.query_row([name], |r| r.get::<_, i64>(0)).unwrap() == 1).then(|| name.to_string())
+    };
+    errors.iter().map(&mut name).collect()
+}
+
+fn of_old_index(path: &Path, errors: &[String]) -> bool {
+    old_indexes(path, errors).is_some_and(|n| !n.is_empty())
+}
+
+/// Whether SQLite shows that all full-text indexes with errors are damaged, although its check says otherwise.
+fn damaged_words(path: &Path, errors: &[String]) -> bool {
+    old_indexes(path, errors).is_some_and(|n| !n.is_empty() && n.iter().all(|n| fts3::unusable(path, n).is_some()))
 }
 
 type Wal = Option<Vec<u8>>;

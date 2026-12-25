@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+pub mod fts3;
+
 use rayon::prelude::*;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::path::{Path, PathBuf};

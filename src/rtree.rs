@@ -2,6 +2,9 @@
 //!
 //! An R-Tree lives in three ordinary tables: `_node` has its pages as blobs, `_parent` the parent of each of
 //! them, and `_rowid` the page of each row. The leaves are not kept in memory, only what they are compared by.
+//!
+//! The tables of Geopoly are the same. They have polygons in `_rowid`, and the tree has the boxes around them. SQLite has
+//! no check for these at all.
 
 use crate::btree::{Kind, Visit, Walk};
 use crate::check::Sum;
@@ -10,7 +13,7 @@ use crate::pager::Db;
 use crate::report::Report;
 use crate::schema::{Table, Virtual};
 use crate::sql::{Cur, tokenize};
-use crate::value::Val;
+use crate::value::{Coll, Encoding, Val};
 use std::collections::{HashMap, HashSet};
 
 /// Although SQLite's check allows one more, nothing can be read then.
@@ -33,16 +36,29 @@ pub struct Shape {
     extra: usize,
     /// Whether the coordinates are integers.
     int: bool,
+    /// Whether the first additional column has polygons.
+    polygons: bool,
 }
 
 pub fn is_rtree(v: &Virtual) -> bool {
-    matches!(v.module.as_str(), "rtree" | "rtree_i32")
+    matches!(v.module.as_str(), "rtree" | "rtree_i32" | "geopoly")
 }
 
 /// `None` if SQLite refuses the parameters, or could.
 pub fn shape(v: &Virtual) -> Option<Shape> {
     if v.args.len() > MAX_ARGS {
         return None;
+    }
+    if v.module == "geopoly" {
+        // SQLite makes a table out of the parameters.
+        let columns: String = v.args.iter().map(|a| format!(", {a}")).collect();
+        let t = Table::parse(&format!("CREATE TABLE x(_shape{columns})"), Encoding::Utf8, true)?;
+        let mut names = HashSet::new();
+        let ok = t.cols.len() == 1 + v.args.len() && t.constraints.is_empty() && !t.without_rowid;
+        let ok = ok && t.cols.iter().all(|c| names.insert(c.name.to_ascii_lowercase()));
+        // SQLite looks for the collations.
+        let ok = ok && t.cols.iter().all(|c| !matches!(c.coll, Coll::Unknown(_)));
+        return ok.then_some(Shape { coords: 4, extra: t.cols.len(), int: false, polygons: true });
     }
     let mut names = HashSet::new();
     let (mut coords, mut extra) = (0, 0);
@@ -62,7 +78,7 @@ pub fn shape(v: &Virtual) -> Option<Shape> {
         }
     }
     let ok = (2..=2 * MAX_DIMENSIONS).contains(&coords) && coords.is_multiple_of(2);
-    ok.then_some(Shape { coords, extra, int: v.module == "rtree_i32" })
+    ok.then_some(Shape { coords, extra, int: v.module == "rtree_i32", polygons: false })
 }
 
 fn has(t: &Table, names: &[&str]) -> bool {
@@ -246,6 +262,80 @@ impl Visit for Cells<'_> {
     }
 }
 
+type Box2 = [f32; 4];
+
+/// The least box around a polygon, as SQLite computes it. The polygon is a blob: a number for the order of the bytes, the
+/// number of corners, and their coordinates.
+fn around(polygon: &[u8]) -> Option<Box2> {
+    let ([order, a, b, c], rest) = polygon.split_first_chunk()?;
+    let n = usize::from(*a) << 16 | usize::from(*b) << 8 | usize::from(*c);
+    if n < 3 || rest.len() != 8 * n {
+        return None;
+    }
+    let number = match order {
+        0 => f32::from_be_bytes,
+        1 => f32::from_le_bytes,
+        _ => return None,
+    };
+    let mut out: Option<Box2> = None;
+    for &[a, b, c, d, e, f, g, h] in rest.as_chunks().0 {
+        let (x, y) = (number([a, b, c, d]), number([e, f, g, h]));
+        let o = out.get_or_insert([x, x, y, y]);
+        for (i, v) in [(0, x), (2, y)] {
+            if v < o[i] {
+                o[i] = v;
+            } else if v > o[i + 1] {
+                o[i + 1] = v;
+            }
+        }
+    }
+    out
+}
+
+/// The boxes of all rows in these leaves.
+struct Boxes<'a>(Cells<'a>);
+
+impl Visit for Boxes<'_> {
+    type Acc = Vec<(i64, Box2)>;
+    fn start(&self) -> Self::Acc {
+        vec![]
+    }
+    fn row(&self, acc: &mut Self::Acc, no: i64, rec: &[Val]) {
+        if let Some(Val::Blob(b)) = rec.get(1).filter(|_| self.0.leaves.contains(&no)) {
+            for c in self.0.shape.cells(b).into_iter().flatten() {
+                let mut ends = [0.0; 4];
+                ends.iter_mut().zip(c.coords.as_chunks().0).for_each(|(e, b)| *e = f32::from_be_bytes(*b));
+                acc.push((c.id, ends));
+            }
+        }
+    }
+    fn merge(&self, into: &mut Self::Acc, mut from: Self::Acc) {
+        into.append(&mut from);
+    }
+}
+
+/// The boxes around all polygons.
+struct Polygons;
+
+impl Visit for Polygons {
+    type Acc = Vec<(i64, Option<Box2>)>;
+    fn start(&self) -> Self::Acc {
+        vec![]
+    }
+    fn row(&self, acc: &mut Self::Acc, id: i64, rec: &[Val]) {
+        acc.push((
+            id,
+            match rec.get(2) {
+                Some(Val::Blob(b)) => around(b),
+                _ => None,
+            },
+        ));
+    }
+    fn merge(&self, into: &mut Self::Acc, mut from: Self::Acc) {
+        into.append(&mut from);
+    }
+}
+
 struct Tree<'a> {
     name: &'a str,
     shape: Shape,
@@ -403,6 +493,28 @@ pub fn check(db: &Db, report: &Report, name: &str, shape: Shape, roots: [u32; 3]
     let (parents, seen) = (std::mem::take(&mut t.parents), &t.seen);
     for (no, parent) in parents.iter().filter(|(no, _)| !seen.contains(no)) {
         t.error(|| format!("{name}{} says that node {no} is below node {parent}, but it is not", PARTS[1]));
+    }
+    if t.rows == stored.sum && shape.polygons {
+        let visit = Boxes(Cells { shape, leaves: &t.leaves });
+        let (mut boxes, mut polygons) = rayon::join(
+            || Walk { db, name: "", kind: Kind::Rowid, report: &quiet, visit: &visit, verify: false }.run(nodes).acc,
+            || {
+                Walk { db, name: "", kind: Kind::Rowid, report: &quiet, visit: &Polygons, verify: false }
+                    .run(rowids)
+                    .acc
+            },
+        );
+        boxes.sort_unstable_by_key(|b| b.0);
+        polygons.sort_unstable_by_key(|p| p.0);
+        // They have the same rows.
+        for ((row, cell), (_, polygon)) in boxes.iter().zip(&polygons) {
+            match polygon {
+                None => t.error(|| format!("row {row} has no valid polygon")),
+                // What is not a number has been reported.
+                Some(p) if p.iter().zip(cell).all(|(p, c)| p == c || p.is_nan()) => {}
+                Some(_) => t.error(|| format!("the box of row {row} in the tree is not the one around its polygon")),
+            }
+        }
     }
     if t.rows == stored.sum || stored.odd {
         return;

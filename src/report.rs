@@ -24,6 +24,8 @@ pub fn printable(msg: String) -> String {
 #[derive(Default)]
 pub struct Report {
     count: AtomicU64,
+    /// How many of these are about foreign keys.
+    foreign: AtomicU64,
     errors: Mutex<BinaryHeap<String>>,
     notes: Mutex<BTreeSet<String>>,
     incomplete: AtomicBool,
@@ -44,6 +46,16 @@ impl Report {
         } else if let Some(mut last) = kept.peek_mut().filter(|last| msg < **last) {
             *last = msg;
         }
+    }
+
+    /// Where a foreign key is violated.
+    pub fn foreign(&self, msg: impl FnOnce() -> String) {
+        self.foreign.fetch_add(1, Relaxed);
+        self.error(msg);
+    }
+
+    pub fn foreign_keys(&self) -> u64 {
+        self.foreign.load(Relaxed)
     }
 
     /// Something worth knowing that does not affect the verdict.
@@ -76,10 +88,7 @@ impl Report {
     }
 
     pub fn virtual_table(&self, name: &str, module: &str) {
-        let how = match module {
-            "fts3" | "fts4" => format!("SQLite can do it with PRAGMA integrity_check('{name}')"),
-            _ => format!("that needs a program with the module {module}"),
-        };
+        let how = format!("that needs a program with the module {module}");
         self.unverified(format!("{name}: this virtual table was not checked, only the tables behind it; {how}"));
     }
 

@@ -878,18 +878,18 @@ fn positions(list: &[u8], mut f: impl FnMut(i64)) {
 /// Entries of the index. SQLite's own checksum for them is weak: it overlooks some differences, and others on ARM than on
 /// a PC, as it depends on whether the compiler takes bytes for signed numbers.
 #[derive(Default)]
-struct Entries {
+pub struct Entries {
     all: Sum,
     /// For each row, if asked for.
     rows: Option<HashMap<i64, Sum>>,
 }
 
 impl Entries {
-    fn new(by_row: bool) -> Entries {
+    pub fn new(by_row: bool) -> Entries {
         Entries { all: Sum::default(), rows: by_row.then(HashMap::new) }
     }
 
-    fn add(&mut self, rowid: i64, pos: i64, word: &Hash) {
+    pub fn add(&mut self, rowid: i64, pos: i64, word: &Hash) {
         let mut h = word.clone();
         h.int(1, rowid as u64);
         h.int(2, pos as u64);
@@ -900,7 +900,11 @@ impl Entries {
         }
     }
 
-    fn merge(&mut self, o: Entries) {
+    pub fn is_same(&self, o: &Entries) -> bool {
+        self.all == o.all
+    }
+
+    pub fn merge(&mut self, o: Entries) {
         self.all.merge(o.all);
         if let (Some(a), Some(b)) = (&mut self.rows, o.rows) {
             b.into_iter().for_each(|(k, h)| a.entry(k).or_default().merge(h));
@@ -1020,7 +1024,7 @@ fn bytes<'a>(v: &'a Val) -> Cow<'a, [u8]> {
 }
 
 /// The text of a value, in UTF-8. `Err` if that depends on the version of SQLite.
-fn text<'a>(v: &'a Val, enc: Encoding) -> Result<Cow<'a, [u8]>, ()> {
+pub fn text<'a>(v: &'a Val, enc: Encoding) -> Result<Cow<'a, [u8]>, ()> {
     match v {
         Val::Real(r) => {
             let digits = format!("{r:e}").split('e').next().map_or(0, |m| m.bytes().filter(u8::is_ascii_digit).count());
@@ -1056,7 +1060,7 @@ struct TextVisit<'a> {
     by_row: bool,
 }
 
-fn sizes(rowid: i64, numbers: impl Iterator<Item = usize>) -> u64 {
+pub fn sizes(rowid: i64, numbers: impl Iterator<Item = usize>) -> u64 {
     let mut h = Hash::new();
     h.int(1, rowid as u64);
     numbers.for_each(|n| h.int(2, n as u64));
@@ -1208,7 +1212,7 @@ impl Visit for SizeVisit<'_> {
 }
 
 /// All rows of a small table.
-struct Rows;
+pub struct Rows;
 
 impl Visit for Rows {
     type Acc = Vec<Vec<Val<'static>>>;
@@ -1220,6 +1224,65 @@ impl Visit for Rows {
     }
     fn merge(&self, into: &mut Self::Acc, mut from: Self::Acc) {
         into.append(&mut from);
+    }
+}
+
+/// How to repair an index.
+pub fn advise(report: &Report, name: &str, text: &str) {
+    let n = name.replace('"', "\"\"");
+    report.note(format!(
+        "{name}: if the text in {text} is right, SQLite can build the index again: \
+         INSERT INTO \"{n}\"(\"{n}\") VALUES('rebuild')"
+    ));
+}
+
+pub fn unsure(report: &Report, name: &str, row: i64) {
+    report.unverified(format!(
+        "{name}: the text was not compared with the index, as row {row} has a value whose text depends on the \
+         version of SQLite"
+    ));
+}
+
+/// Finds out for which rows the entries, or the numbers of words, are not those of the text.
+pub fn wrong_rows(
+    of_index: Entries,
+    of_text: Entries,
+    by_row: &HashMap<i64, u64>,
+    stored: Option<&HashMap<i64, u64>>,
+) -> BTreeMap<i64, &'static str> {
+    let (of_index, of_text) = (of_index.rows.unwrap_or_default(), of_text.rows.unwrap_or_default());
+    let mut wrong = BTreeMap::new();
+    for (row, h) in &of_text {
+        if of_index.get(row) != Some(h) {
+            wrong.insert(*row, "the index does not suit the text of row");
+        }
+    }
+    for row in of_index.keys().filter(|r| !of_text.contains_key(r)) {
+        let there = by_row.contains_key(row);
+        let missing = "the index still has words of the missing row";
+        wrong.insert(*row, if there { "the index does not suit the text of row" } else { missing });
+    }
+    if let Some(stored) = stored {
+        for (row, h) in by_row {
+            match stored.get(row) {
+                Some(x) if x == h => {}
+                Some(_) => _ = wrong.entry(*row).or_insert("the numbers of words do not suit the text of row"),
+                None => _ = wrong.entry(*row).or_insert("there are no numbers of words for row"),
+            }
+        }
+        for row in stored.keys().filter(|r| !by_row.contains_key(r)) {
+            wrong.entry(*row).or_insert("there are numbers of words for the missing row");
+        }
+    }
+    wrong
+}
+
+pub fn name_rows(wrong: &BTreeMap<i64, &str>, error: impl Fn(&str)) {
+    for (row, what) in wrong.iter().take(NAMED) {
+        error(&format!("{what} {row}"));
+    }
+    if wrong.len() > NAMED {
+        error(&format!("the same goes for {} other rows", wrong.len() - NAMED));
     }
 }
 
@@ -1243,12 +1306,7 @@ impl Check<'_> {
     fn error(&self, what: &str) {
         self.report.error(|| format!("{}: {what}", self.name));
         if self.shape.content == Content::Own {
-            let n = self.name.replace('"', "\"\"");
-            self.report.note(format!(
-                "{}: if the text in {}_content is right, SQLite can build the index again: \
-                 INSERT INTO \"{n}\"(\"{n}\") VALUES('rebuild')",
-                self.name, self.name
-            ));
+            advise(self.report, self.name, &format!("{}_content", self.name));
         }
     }
 
@@ -1406,11 +1464,7 @@ impl Check<'_> {
             return Ok(());
         }
         if let Some(row) = texts.unsure {
-            self.report.unverified(format!(
-                "{}: the text was not compared with the index, as row {row} has a value whose text depends on the \
-                 version of SQLite",
-                self.name
-            ));
+            unsure(self.report, self.name, row);
             return Ok(());
         }
         if totals != texts.totals {
@@ -1418,7 +1472,7 @@ impl Check<'_> {
             fine = false;
         }
         let same_sizes = !self.shape.sizes || sizes.sizes == texts.sizes;
-        if entries.all == texts.entries.all && same_sizes {
+        if entries.is_same(&texts.entries) && same_sizes {
             return Ok(());
         }
         // Finds out which rows it is.
@@ -1426,36 +1480,9 @@ impl Check<'_> {
             || self.walk(4, &visit(true)),
             || rayon::join(|| read(true), || self.walk(3, &SizeVisit { shape: self.shape, by_row: true })),
         );
-        let (of_index, of_text) = (entries?.rows.unwrap_or_default(), texts.entries.rows.unwrap_or_default());
-        let mut wrong: BTreeMap<i64, &str> = BTreeMap::new();
-        for (row, h) in &of_text {
-            if of_index.get(row) != Some(h) {
-                wrong.insert(*row, "the index does not suit the text of row");
-            }
-        }
-        for row in of_index.keys().filter(|r| !of_text.contains_key(r)) {
-            let there = texts.by_row.contains_key(row);
-            let missing = "the index still has words of the missing row";
-            wrong.insert(*row, if there { "the index does not suit the text of row" } else { missing });
-        }
-        if self.shape.sizes {
-            for (row, h) in &texts.by_row {
-                match sizes.by_row.get(row) {
-                    Some(x) if x == h => {}
-                    Some(_) => _ = wrong.entry(*row).or_insert("the numbers of words do not suit the text of row"),
-                    None => _ = wrong.entry(*row).or_insert("there are no numbers of words for row"),
-                }
-            }
-            for row in sizes.by_row.keys().filter(|r| !texts.by_row.contains_key(r)) {
-                wrong.entry(*row).or_insert("there are numbers of words for the missing row");
-            }
-        }
-        for (row, what) in wrong.iter().take(NAMED) {
-            self.error(&format!("{what} {row}"));
-        }
-        if wrong.len() > NAMED {
-            self.error(&format!("the same goes for {} other rows", wrong.len() - NAMED));
-        }
+        let stored = self.shape.sizes.then_some(&sizes.by_row);
+        let wrong = wrong_rows(entries?, texts.entries, &texts.by_row, stored);
+        name_rows(&wrong, |e| self.error(e));
         if wrong.is_empty() && fine {
             self.error("the index does not suit the text");
         }

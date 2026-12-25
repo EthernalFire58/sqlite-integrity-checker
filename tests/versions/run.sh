@@ -19,7 +19,7 @@ build() {
     # On other machines, and with some compilers, long double is not longer than double.
     case $kind-$(uname -m) in short-x86_64) flags=-mlong-double-64 ;; *) flags= ;; esac
     # shellcheck disable=SC2086
-    cc -O1 -w -fPIC -shared $flags -DSQLITE_ENABLE_JSON1 -DSQLITE_OMIT_LOAD_EXTENSION -I"$src/sqlite3" \
+    cc -O1 -w -fPIC -shared $flags -DSQLITE_ENABLE_JSON1 -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_OMIT_LOAD_EXTENSION -I"$src/sqlite3" \
         "$src/sqlite3/sqlite3.c" -o "$src/lib.so" -lm
 }
 export -f build

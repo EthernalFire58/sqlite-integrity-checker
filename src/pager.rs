@@ -998,7 +998,7 @@ mod tests {
     /// The number of rows, if everything is right.
     fn rows(db: &Db) -> u64 {
         let report = crate::report::Report::default();
-        let rows = crate::check::check(db, &report).rows;
+        let rows = crate::check::check(db, &report, false).rows;
         let (_, errors, notes) = report.finish();
         assert!(errors.is_empty() && notes.is_empty(), "{errors:?} {notes:?}");
         rows

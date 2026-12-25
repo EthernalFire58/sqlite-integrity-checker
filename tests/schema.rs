@@ -468,6 +468,43 @@ fn surplus_values_without_rowid() {
     assert_eq!(found, 3);
 }
 
+/// If all columns are in the key, SQLite cannot copy rows with one value too many. If not, it ignores that.
+#[test]
+fn surplus_values_in_keys() {
+    let columns = [
+        ("a, b, PRIMARY KEY (a)", "a, PRIMARY KEY (a)", false),
+        ("a, b, c, PRIMARY KEY (b, a)", "a, b, PRIMARY KEY (b, a)", false),
+        ("a, b, c, d AS (a), PRIMARY KEY (b, a)", "a, b, d AS (a), PRIMARY KEY (b, a)", false),
+        ("a, b, c, PRIMARY KEY (a)", "a, b, PRIMARY KEY (a)", true),
+        ("a, b, PRIMARY KEY (b, a)", "a, b, PRIMARY KEY (b, a)", true),
+        // Twice in the key.
+        ("a, b, PRIMARY KEY (a, a COLLATE NOCASE)", "a, PRIMARY KEY (a, a COLLATE NOCASE)", false),
+    ];
+    let t = Temp::new("keys");
+    for (before, after, fine) in columns {
+        let names = if before.contains("c,") { "a, b, c" } else { "a, b" };
+        for rows in [1, 2, 300] {
+            let b = file(&format!(
+                "CREATE TABLE t({before}) WITHOUT ROWID; WITH n(a, b, c) AS (SELECT 1, 2, 3 UNION ALL
+                 SELECT a + 1, b, c FROM n WHERE a < {rows}) INSERT INTO t({names}) SELECT {names} FROM n;
+                 UPDATE sqlite_schema SET sql = 'CREATE TABLE t({after}) WITHOUT ROWID'"
+            ));
+            std::fs::write(&t.0, &b).unwrap();
+            assert_eq!(sqlite_verdict(&t.0), Ok(vec![]));
+            let copy = format!("CREATE TABLE x({after}) WITHOUT ROWID; INSERT INTO x SELECT * FROM t");
+            let copy = Connection::open(&t.0).unwrap().execute_batch(&copy);
+            assert_eq!(copy.is_ok(), fine, "{after}, {rows}: {copy:?}");
+            std::fs::write(&t.0, &b).unwrap();
+            // With such an order, VACUUM fails too.
+            assert!(trouble(&t.0).is_ok() || !fine, "{after}, {rows}: {:?}", trouble(&t.0));
+            std::fs::write(&t.0, &b).unwrap();
+            let o = sqlite_parcheck::check_file(&t.0).unwrap();
+            assert_eq!(o.errors.iter().any(|e| e.contains("too many values")), !fine, "{after}: {:?}", o.errors);
+            assert!(!fine || o.error_count == 0, "{:?}", o.errors);
+        }
+    }
+}
+
 /// AUTOINCREMENT needs a table for its last numbers. SQLite's check does not look for it, but nothing can be added.
 #[test]
 fn table_of_the_last_numbers() {
@@ -641,7 +678,7 @@ fn chains_of_columns() {
         (18, "@ + @"),
         (60, "@ + @"),
         (500, "@ + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1"),
-        (5, "quote(@)"),
+        (5, "unistr_quote(@)"),
     ] {
         for index in ["", "; CREATE INDEX i ON t(c1)"] {
             let t = Temp::new("chain");
@@ -664,7 +701,7 @@ fn chains_of_columns() {
     }
     let certain = |n, step| results.iter().filter(|r| (r.0, r.1) == (n, step)).all(|r| !r.2);
     assert!(certain(5, "@ + 1") && certain(300, "@ + 1") && certain(10, "@ + @"), "{results:?}");
-    assert!(!certain(1001, "@") && !certain(60, "@ + @") && !certain(5, "quote(@)"), "{results:?}");
+    assert!(!certain(1001, "@") && !certain(60, "@ + @") && !certain(5, "unistr_quote(@)"), "{results:?}");
     assert!(time.elapsed().as_secs() < 60);
     // Columns that depend on themselves: SQLite does not look at them, and we do not know them.
     for (cols, known) in
@@ -1174,6 +1211,11 @@ fn computed_functions() {
         "b -> 'y'",
         "b -> 0",
         "json_valid(b)",
+        "json(b)",
+        "json_type(b)",
+        "json_type(b, '$.y')",
+        "json_array_length(b)",
+        "json_array_length(b, '$.y')",
     ];
     let fraction = &json[2];
     let documents =
@@ -1181,11 +1223,39 @@ fn computed_functions() {
     let numbers = "(1, 'x'), (-2.5, x'6162'), (3, NULL), (NULL, 'b'), ('12', x''), (1e10, '7.5'), (0, '')";
     let mixed = "(1, 'x'), (-2.5, ' ab '), (3, NULL), ('12', x'6162'), (1e10, ''), (0, 'É')";
     let both = [&text[..], &number].concat();
+    let times = [
+        "date(a)",
+        "datetime(a) IS a",
+        "strftime('%Y', a)",
+        "date(a, '+1 month')",
+        "time(a, '+90 minutes')",
+        "julianday(a)",
+        "unixepoch(a)",
+        "date(b, 'unixepoch')",
+        "strftime('%s', b, 'unixepoch', 'start of year')",
+        "quote(a)",
+        "printf('%05d', b)",
+        "concat(a, '-', b)",
+        "concat_ws('/', a, b, 7)",
+        "unicode(a)",
+        "octet_length(a)",
+        "char(65, b % 50 + 60)",
+        "unhex(a)",
+        "ceil(b / 1000.0)",
+        "floor(b / 1000.0)",
+        "mod(b, 7)",
+        "sqrt(b)",
+    ];
     // Only some values of the last one are computed here: blobs and numbers with a fraction as text are not.
-    let groups: [(&str, &[&str], bool); 4] = [
+    let groups: [(&str, &[&str], bool); 5] = [
         ("(1, 'x'), ('b', ' ab '), (3, NULL), (NULL, 'b,b'), ('12', '3bb12'), (7, ''), (0, 'É')", &text, true),
         (numbers, &number, true),
         (documents, &json, true),
+        (
+            "('2024-02-29', 1), ('2023-12-31 23:59:58', 86400), ('12:30', 1700000000), ('ab', 0), (NULL, 77)",
+            &times,
+            true,
+        ),
         (mixed, &both, false),
     ];
     let mut variants = vec![];
@@ -1209,7 +1279,9 @@ fn computed_functions() {
                     let [t2, i2] = sql(second).map(|s| s.replace('\'', "''"));
                     variants.push((
                         // A number with a fraction would become text here.
-                        certain && !(table.contains("TEXT") && (rows == numbers || [first, second].contains(&fraction))),
+                        certain
+                            && !(table.contains("TEXT") && second.starts_with(['j', 'c', 'f', 'm', 's']) && exprs.len() == times.len())
+                            && !(table.contains("TEXT") && (rows == numbers || [first, second].contains(&fraction))),
                         first == second,
                         format!(
                             "PRAGMA encoding = '{encoding}'; {t}; {i}; INSERT INTO t(a, b) VALUES {rows};

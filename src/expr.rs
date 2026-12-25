@@ -679,6 +679,31 @@ pub enum Func {
     JsonValue,
     /// `->`
     JsonPart,
+    /// `json(x)`
+    Json,
+    JsonType,
+    JsonArrayLength,
+    Date,
+    Time,
+    DateTime,
+    JulianDay,
+    UnixEpoch,
+    StrFTime,
+    Unicode,
+    Char,
+    Quote,
+    Format,
+    Concat,
+    ConcatWs,
+    OctetLength,
+    Unhex,
+    ZeroBlob,
+    Ceil,
+    Floor,
+    Trunc,
+    Sqrt,
+    Mod,
+    Pi,
     /// `likely(x)` and the like: x, but without its collation.
     Same,
     /// Not computed here, and SQLite may stop with an error.
@@ -731,10 +756,9 @@ const FUNCTIONS: &str = "-> 2 2 ->> 2 2 abs 1 1 acos 1 1 acosh 1 1 asin 1 1 asin
     load_extension - - match 2 n nth_value - - ntile - - percent_rank - - rank - - row_number - - \
     sqlite_log - - string_agg - - sum - - total - -";
 
-/// Functions that may stop with an error instead of a result, besides those of JSON: for dates, because
-/// 'now' is forbidden here.
-const RAISING: &str = "zeroblob unistr match date time datetime julianday unixepoch strftime timediff printf \
-    format";
+/// Functions that are not computed here and may stop with an error instead of a result, besides those of JSON:
+/// for dates, because 'now' is forbidden here.
+const RAISING: &str = "unistr match timediff";
 
 /// Whether SQLite accepts the call; `None` if it has no such function.
 fn call_allowed(name: &str, args: usize, place: Place) -> Option<bool> {
@@ -884,6 +908,30 @@ impl Ast {
                     "sign" => Func::Sign,
                     "json_valid" if list.len() == 1 => Func::JsonValid,
                     "json_extract" if list.len() == 2 => Func::JsonExtract,
+                    "json" => Func::Json,
+                    "json_type" => Func::JsonType,
+                    "json_array_length" => Func::JsonArrayLength,
+                    "date" => Func::Date,
+                    "time" => Func::Time,
+                    "datetime" => Func::DateTime,
+                    "julianday" => Func::JulianDay,
+                    "unixepoch" => Func::UnixEpoch,
+                    "strftime" => Func::StrFTime,
+                    "unicode" => Func::Unicode,
+                    "char" => Func::Char,
+                    "quote" => Func::Quote,
+                    "printf" | "format" => Func::Format,
+                    "concat" => Func::Concat,
+                    "concat_ws" => Func::ConcatWs,
+                    "octet_length" => Func::OctetLength,
+                    "unhex" => Func::Unhex,
+                    "zeroblob" => Func::ZeroBlob,
+                    "ceil" | "ceiling" => Func::Ceil,
+                    "floor" => Func::Floor,
+                    "trunc" => Func::Trunc,
+                    "sqrt" => Func::Sqrt,
+                    "mod" => Func::Mod,
+                    "pi" => Func::Pi,
                     "->>" => Func::JsonValue,
                     "->" => Func::JsonPart,
                     f if f.starts_with("json") || RAISING.split(' ').any(|r| r == f) => Func::Raises,
@@ -1234,11 +1282,16 @@ impl Expr {
 
     /// Whether SQLite could stop with an error instead of a value.
     pub fn may_fail(&self) -> bool {
-        use Func::{Abs, Glob, Hex, JsonExtract, JsonPart, JsonValue, Like, Raises, Replace};
+        use Func::{Abs, Char, Concat, ConcatWs, Format, Glob, Hex, Like, Quote, Raises, Replace, ZeroBlob};
+        use Func::{Date, DateTime, JulianDay, StrFTime, Time, UnixEpoch};
+        use Func::{Json, JsonArrayLength, JsonExtract, JsonPart, JsonType, JsonValue};
         match self {
             Expr::Opaque(Some(_), _) | Expr::Call(Abs | Glob | Like | Raises, ..) => true,
             // For what is too long, or no JSON.
-            Expr::Call(Hex | Replace | JsonExtract | JsonPart | JsonValue, ..) => true,
+            Expr::Call(Char | Concat | ConcatWs | Format | Hex | Quote | Replace | ZeroBlob, ..) => true,
+            Expr::Call(Json | JsonArrayLength | JsonExtract | JsonPart | JsonType | JsonValue, ..) => true,
+            // For the current time and the time zone.
+            Expr::Call(Date | DateTime | JulianDay | StrFTime | Time | UnixEpoch, ..) => true,
             // The most common ones, as this is asked for every row.
             Expr::Val(_) | Expr::Col(_) => false,
             Expr::Un(_, a) | Expr::IsNull(a) => a.may_fail(),
@@ -1772,7 +1825,7 @@ mod tests {
             let e = resolve(sql, Place::Check).expect(sql);
             assert_eq!(e.eval(&R, Encoding::Utf8).unwrap().display(Encoding::Utf8), want, "{sql}");
         }
-        for sql in ["'1abc' / 1", "unhex(t)", "1.5 || 'x'", "x'61' LIKE 'a%'"] {
+        for sql in ["'1abc' / 1", "exp(i)", "1.5 || 'x'", "x'61' LIKE 'a%'"] {
             assert!(resolve(sql, Place::Check).expect(sql).eval(&R, Encoding::Utf8).is_err(), "{sql}");
         }
     }
@@ -2163,6 +2216,25 @@ mod tests {
                         "sign",
                         "json_valid",
                         "json_extract",
+                        "json",
+                        "json_type",
+                        "json_array_length",
+                        "date",
+                        "datetime",
+                        "strftime",
+                        "quote",
+                        "printf",
+                        "concat",
+                        "concat_ws",
+                        "unicode",
+                        "char",
+                        "octet_length",
+                        "unhex",
+                        "zeroblob",
+                        "ceil",
+                        "trunc",
+                        "sqrt",
+                        "mod",
                     ];
                     put(f[r(f.len())]);
                     out.push("(".into());

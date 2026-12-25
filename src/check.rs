@@ -7,16 +7,37 @@
 use crate::btree::{Kind, Order, Tree, Visit, Walk};
 use crate::expr::{self, Affinity, Expr, Unsure, apply_affinity};
 use crate::hash::Hash;
+use crate::keys;
 use crate::pager::{Db, PtrKind};
 use crate::query;
 use crate::report::Report;
 use crate::schema::{Default as ColDefault, Generated, Index, Key, KeyPart, Table, Virtual, virtual_table};
 use crate::value::{Coll, Encoding, Val, be32, schema_text, text_to_number};
-use crate::{fts5, rtree};
+use crate::words;
+use crate::{fts3, fts5, rtree};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+/// Whether SQLite accepts the parameters of a virtual table that only shows something else and has no contents of its own.
+/// `None` for other tables.
+fn shows_others(v: &Virtual) -> Option<bool> {
+    let args: Vec<String> = v.args.iter().map(|a| schema_text(&fts3::unquote(a.as_bytes()))).collect();
+    let is = |i: usize, names: &[&str]| names.iter().any(|n| args[i].eq_ignore_ascii_case(n));
+    Some(match v.module.as_str() {
+        // It could be for an attached database, but nobody can know the name of that one.
+        "dbstat" => args.is_empty() || is(0, &["main", "temp"]),
+        // The name of a database can only be before that of the table in the schema for temporary tables.
+        "fts4aux" => args.len() == 1,
+        "fts5vocab" => args.len() == 2 && is(1, &["col", "row", "instance"]),
+        "fts3tokenize" => {
+            let args: Vec<_> = args.into_iter().map(String::into_bytes).collect();
+            args.is_empty() || words::Words::old(&args).is_ok()
+        }
+        _ => return None,
+    })
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Sum {
@@ -147,6 +168,7 @@ impl Plan {
                 unique: ix.unique.then_some(ix.key.len()),
                 fields: Some(parts.len()),
                 more: false,
+                most: None,
                 parts,
                 before: vec![],
             },
@@ -279,14 +301,18 @@ fn may_fail(t: &Table) -> Vec<bool> {
     out
 }
 
-struct Row<'r> {
+pub struct Row<'r> {
     table: &'r Table,
     rowid: Val<'r>,
     rec: &'r [Val<'r>],
     enc: Encoding,
 }
 
-impl Row<'_> {
+impl<'r> Row<'r> {
+    pub fn new(table: &'r Table, rowid: i64, rec: &'r [Val<'r>], enc: Encoding) -> Row<'r> {
+        Row { table, rowid: Val::Int(rowid), rec, enc }
+    }
+
     fn get(&self, col: usize) -> Option<&Val<'_>> {
         if self.table.rowid_alias == Some(col) {
             return Some(&self.rowid);
@@ -302,7 +328,7 @@ impl Row<'_> {
     }
 
     /// The value of a virtual column too.
-    fn value(&self, c: usize) -> Result<Val<'_>, Unsure> {
+    pub fn value(&self, c: usize) -> Result<Val<'_>, Unsure> {
         let col = &self.table.cols[c];
         let v = match &col.expr {
             Some(e) => apply_affinity(e.eval(self, self.enc)?, col.affinity, self.enc)?,
@@ -321,7 +347,7 @@ impl Row<'_> {
         col.affinity == Affinity::Text && matches!(computed, Some(Ok(Val::Int(_) | Val::Real(_))))
     }
 
-    fn label(&self) -> String {
+    pub fn label(&self) -> String {
         match self.table.primary().filter(|_| self.table.without_rowid) {
             Some(pk) => {
                 let show = |k: &KeyPart| self.get(k.col()?).map(|v| v.display(self.enc));
@@ -674,8 +700,8 @@ struct Checker<'a> {
     sound: AtomicBool,
 }
 
-pub fn check(db: &Db, report: &Report) -> Stats {
-    Checker { db, report, sound: AtomicBool::new(true) }.run()
+pub fn check(db: &Db, report: &Report, foreign_keys: bool) -> Stats {
+    Checker { db, report, sound: AtomicBool::new(true) }.run(foreign_keys)
 }
 
 impl Checker<'_> {
@@ -687,7 +713,7 @@ impl Checker<'_> {
         t
     }
 
-    fn run(&self) -> Stats {
+    fn run(&self, foreign_keys: bool) -> Stats {
         if let Some(n) = self.db.promised {
             self.report.error(|| format!("the file is too short: {} pages instead of {n}", self.db.pages));
         }
@@ -703,7 +729,7 @@ impl Checker<'_> {
         let mut max_root = 1;
         // The kind and position of whatever can be read from or have triggers.
         let mut sources: HashMap<String, (&str, i64)> = HashMap::new();
-        let (mut rtrees, mut texts) = (vec![], vec![]);
+        let (mut rtrees, mut texts, mut old_texts) = (vec![], vec![], vec![]);
         // Two names of the schema itself are taken.
         let mut seen: HashSet<_> = ["sqlite_master", "sqlite_schema"].map(|n| (false, false, n.to_string())).into();
         for o in &objects {
@@ -738,8 +764,14 @@ impl Checker<'_> {
                             rtrees.push((o, v));
                         } else if v.module == "fts5" {
                             texts.push((o, v));
+                        } else if fts3::is_fts(&v) {
+                            old_texts.push((o, v));
                         } else {
-                            self.report.virtual_table(&o.name, &v.module);
+                            match shows_others(&v) {
+                                Some(true) => {}
+                                Some(false) => self.report.not_understood(&o.name),
+                                None => self.report.virtual_table(&o.name, &v.module),
+                            }
                         }
                     }
                     // Variables as in Tcl can stand there, which are not understood here.
@@ -812,7 +844,19 @@ impl Checker<'_> {
             self.rtree(o, v, part, |name| triggered.contains(&lower(name)));
         });
         texts.par_iter().for_each(|(o, v)| self.fts5(o, v, |name| groups.get(&lower(name)).and_then(|g| g.0)));
+        old_texts.par_iter().for_each(|(o, v)| {
+            let kind = |name: &str| sources.get(&lower(name)).map(|s| s.0);
+            self.fts3(o, v, |name| groups.get(&lower(name)).and_then(|g| g.0), kind);
+        });
         self.pages(max_root);
+        if foreign_keys {
+            let kind = |name: &str| match name {
+                "sqlite_master" | "sqlite_schema" => Some("view"),
+                _ => sources.get(name).map(|s| s.0),
+            };
+            let tables = groups.values().filter_map(|(t, indexes)| Some(((*t)?, &indexes[..])));
+            self.foreign_keys(tables.collect(), kind);
+        }
         if let (None, Some(p)) = (self.db.promised, self.db.missing()) {
             // SQLite does the same, or reports an I/O error, depending on how it reads the page.
             self.report
@@ -883,6 +927,126 @@ impl Checker<'_> {
             return self.report.note(format!("{}: this index was not checked because of the errors above", o.name));
         }
         fts5::check(self.db, self.report, &o.name, &shape, roots);
+    }
+
+    fn fts3<'o>(
+        &self,
+        o: &Object,
+        v: &Virtual,
+        find: impl Fn(&str) -> Option<&'o Object>,
+        kind: impl Fn(&str) -> Option<&'o str>,
+    ) {
+        let Some(mut shape) = fts3::shape(v) else { return self.report.not_understood(&o.name) };
+        let parse = |o: &Object| Table::parse(o.sql.as_deref()?, self.db.encoding, self.db.descending());
+        // The table with the text, if it is not one of its own.
+        let other = match &shape.content {
+            fts3::Content::Table(name) => Some((name.clone(), find(name), kind(name))),
+            _ => None,
+        };
+        let table = other.as_ref().and_then(|t| t.1).map(parse);
+        if let Some((name, _, kind)) = &other {
+            match (&table, kind) {
+                (Some(None), _) => return self.report.not_understood(&o.name),
+                (Some(Some(t)), _) if !shape.complete(&v.name, t) => return self.report.not_understood(&o.name),
+                (None, Some(_)) if !shape.has_columns() => {
+                    let what = format!("{}: this index was not checked, as its text is in {name}", o.name);
+                    return self.report.unverified(format!("{what}, which is no ordinary table"));
+                }
+                (None, None) if !shape.has_columns() => {
+                    let what = format!("{}: SQLite cannot open it, as there is no table {name}", o.name);
+                    return self.report.suspicious(what);
+                }
+                _ => {}
+            }
+        }
+        let mut parts = [None; fts3::PARTS.len()];
+        for (i, end) in fts3::PARTS.iter().enumerate().filter(|(i, _)| shape.needs(*i)) {
+            let name = format!("{}{end}", v.name);
+            let Some(part) = find(&name) else {
+                self.report.error(|| format!("{}: there is no table {name}", o.name));
+                continue;
+            };
+            if parse(part).is_none_or(|t| !shape.suits(i, &t)) {
+                return self.report.not_understood(&o.name);
+            }
+            parts[i] = Some(part);
+        }
+        if (0..parts.len()).any(|i| shape.needs(i) && parts[i].is_none()) {
+            return;
+        }
+        let roots = parts.map(|p| p.and_then(|p| self.root(p)));
+        let other_root =
+            other.as_ref().and_then(|t| t.1).filter(|_| !matches!(&table, Some(Some(t)) if t.without_rowid));
+        let other_root = other_root.and_then(|t| self.root(t));
+        if !self.sound.load(Relaxed) {
+            return self.report.note(format!("{}: this index was not checked because of the errors above", o.name));
+        }
+        let unchecked = |why: &str| {
+            self.report.unverified(format!("{}: the text was not compared with the index, as {why}", o.name));
+        };
+        let columns = match &table {
+            Some(Some(t)) => shape.columns_of(t),
+            _ => Ok(vec![]),
+        };
+        let mut source = match (&other, &table) {
+            (None, _) if shape.content == fts3::Content::None => fts3::Source::Nowhere,
+            (None, _) => fts3::Source::Own,
+            (Some((name, ..)), Some(Some(t))) => match (&columns, other_root) {
+                (Err(c), _) => {
+                    self.report.error(|| format!("{}: there is no column {c} in {name}, which has its text", o.name));
+                    fts3::Source::Unknown
+                }
+                (Ok(_), None) => {
+                    let what = format!("{}: its text cannot be read, as {name} has no rowid", o.name);
+                    self.report.error(|| what);
+                    fts3::Source::Unknown
+                }
+                (Ok(_), _) if t.cols.iter().any(|c| c.name.eq_ignore_ascii_case("rowid")) => {
+                    unchecked(&format!("{name} has a column with the name rowid"));
+                    fts3::Source::Unknown
+                }
+                (Ok(c), Some(root)) => fts3::Source::Table(t, root, c),
+            },
+            (Some((name, _, Some(_))), _) => {
+                unchecked(&format!("{name} is no ordinary table"));
+                fts3::Source::Unknown
+            }
+            (Some((name, ..)), _) => {
+                self.report.error(|| format!("{}: there is no table {name}, which should have its text", o.name));
+                fts3::Source::Unknown
+            }
+        };
+        match &shape.words {
+            Err(words::Refused::BadOptions) => {
+                let msg = "this index was not checked completely, as SQLite refuses the options of its tokenizer";
+                self.report.suspicious(format!("{}: {msg}", o.name));
+            }
+            Err(words::Refused::Unknown(n)) => unchecked(&format!("SQLite does not have its tokenizer {n}")),
+            Ok(_) => {}
+        }
+        if let Some(f) = &shape.uncompress {
+            unchecked(&format!("it is compressed, and only {f}() of an application can read it"));
+            source = fts3::Source::Unknown;
+        }
+        fts3::check(self.db, self.report, &o.name, &shape, source, roots);
+    }
+
+    fn foreign_keys<'o>(&self, tables: Vec<(&Object, &[&Object])>, kind: impl Fn(&str) -> Option<&'o str> + Sync) {
+        let (enc, descending) = (self.db.encoding, self.db.descending());
+        let read = |(o, indexes): &(&Object, &[&Object])| {
+            let table = Table::parse(o.sql.as_deref()?, enc, descending)?;
+            let unique = indexes.iter().filter_map(|i| table.index(i.sql.as_deref()?, enc, descending));
+            let unique = unique.filter(|i| i.unique).collect();
+            Some((
+                o.name.to_ascii_lowercase(),
+                keys::Source { order: table_order(&table), root: self.root(o)?, unique, table },
+            ))
+        };
+        let tables: HashMap<_, _> = tables.par_iter().filter_map(read).collect();
+        if !self.sound.load(Relaxed) {
+            return self.report.note("the foreign keys were not checked because of the errors above".into());
+        }
+        keys::check(self.db, self.report, &tables, kind);
     }
 
     fn root(&self, o: &Object) -> Option<u32> {
@@ -1294,7 +1458,7 @@ impl Checker<'_> {
     }
 }
 
-fn table_order(t: &Table) -> Option<Order> {
+pub fn table_order(t: &Table) -> Option<Order> {
     let pk = t.primary().filter(|_| t.without_rowid)?;
     let before = pk.key.iter().filter_map(|k| {
         let c = &t.cols[k.col()?];
@@ -1305,6 +1469,7 @@ fn table_order(t: &Table) -> Option<Order> {
         unique: None,
         fields: None,
         more: true,
+        most: t.cols.iter().all(|c| c.stored.is_none_or(|i| i < pk.key.len())).then_some(pk.key.len()),
         before: before.collect(),
     })
 }

@@ -36,7 +36,8 @@ my.db: CORRUPT, 2 errors
 | Option | Meaning |
 |---|---|
 | `-q`, `--quiet` | print only problems; with `-a`, not the notes either |
-| `-a`, `--accept-notes` | exit with 0 even if something could not be checked, such as an unknown function or the contents of FTS4. The notes say what; with `-q`, you will not see that, and damage in it goes unnoticed. This does not cover [what may be damage](#what-is-not-checked) |
+| `-a`, `--accept-notes` | exit with 0 even if something could not be checked, such as a function or a virtual table that only an application has. The notes say what; with `-q`, you will not see that, and damage in it goes unnoticed. This does not cover [what may be damage](#what-is-not-checked) |
+| `-f`, `--foreign-keys` | also find rows whose foreign keys refer to missing rows, like `PRAGMA foreign_key_check` ([more](#foreign-keys)) |
 | `-l`, `--lock` | lock the database during the check, like a reader of SQLite; [one case](#use-lock) is not covered, and on Windows, nobody else can have it open |
 | `-m N`, `--max-errors N` | errors to print per file (default: 100, at most 10,000) |
 | `-j N`, `--threads N` | number of threads (default: 4 per core, as some wait for the disk, up to 64, or 1 per core if that is more) |
@@ -44,7 +45,7 @@ my.db: CORRUPT, 2 errors
 | Exit status | Meaning |
 |---|---|
 | 0 | everything was checked, and no corruption was found |
-| 1 | corruption was found |
+| 1 | corruption was found, or with `-f` a violated foreign key |
 | 2 | no verdict: a file could not be checked, or only in part, or it changed meanwhile |
 
 With several files, it is the highest of these.
@@ -69,6 +70,17 @@ Without `--lock`, changes are only noticed by the size, the time and the first b
 log. The program says then that the result is not reliable. On some systems, two changes within a few milliseconds can
 have the same time, so this is no guarantee.
 
+<a id="foreign-keys"></a>**Foreign keys.** SQLite does not enforce them unless a program asks for it on each connection, so rows
+that refer to nothing are common, and no corruption. `PRAGMA integrity_check` does not look for them either. With
+`--foreign-keys`, this program does, and the last line says `FOREIGN KEYS VIOLATED` if there is nothing worse:
+
+```
+my.db: orders: row 7 refers to a row that is missing in customers
+my.db: FOREIGN KEYS VIOLATED, 1 error
+```
+
+It names up to 100 rows for each foreign key, and says how many more there are.
+
 Corruption found? SQLite's
 [recovery guide](https://www.sqlite.org/recovery.html) is the place to go on; damage that is only in an index is
 repaired by `REINDEX`.
@@ -87,6 +99,9 @@ Measured on 4 cores, with the files already in memory. "Tuned" is SQLite with a 
 
 These are medians of several runs. On this shared machine, the times varied by up to 30% from day to day.
 
+With 5 million rows and two foreign keys (269 MB), `--foreign-keys` takes 0.3 seconds more, and SQLite's
+`PRAGMA foreign_key_check` 12 to 15 seconds. FTS4 gains less: for 190 MB, it is 0.4 seconds here and 1.3 with SQLite.
+
 There are two reasons. For every row, SQLite searches every index for the matching entry. This program reads the table
 and the index once each and compares checksums of their contents, and only if those differ does it look for the rows.
 The rest comes from the cores. Databases with few indexes and large blobs gain little, and with a file that is not in
@@ -103,8 +118,12 @@ memory yet, the disk sets the pace.
   exist that a view or a trigger uses is not looked at, as in SQLite: that is no damage, but what `DROP TABLE` leaves behind.
 - R-Trees, which GeoPackage and other files with maps use as spatial indexes: all nodes, the boxes around them, and that
   no row is missing
-- Full-text search with FTS5: that the index has every word of the text at its place, and nothing else, for all of SQLite's
-  tokenizers and options. If a table does not keep the text itself (`content=`), only the index is checked, as in SQLite.
+- `geopoly` tables, which are R-Trees of polygons. SQLite has no check for them at all. This program also compares each box
+  with its polygon.
+- Full-text search with FTS5, FTS4 and FTS3: that the index has every word of the text at its place, and nothing else, for
+  all of SQLite's tokenizers and options except `icu`. If a table does not keep the text itself (`content=`), only the
+  index is checked, as in SQLite.
+- Foreign keys, if asked for
 - `WITHOUT ROWID` tables, `NOCASE` and `RTRIM`, UTF-16, databases with a write-ahead log
 - What a crash left behind. If there is a rollback journal of an unfinished transaction, the check is about the database
   after SQLite has undone it, but nothing is written. A note says so, as the file is only sound together with the journal.
@@ -114,17 +133,21 @@ memory yet, the disk sets the pace.
 If any of this occurs in a database, the output has a `note:` that says so, and the exit status is 2. With
 `--accept-notes`, it is 0, except for the kinds in the second list.
 
-- The contents of virtual tables other than FTS5 and R-Trees, such as the older FTS3 and FTS4. The ordinary tables behind
-  them are checked. For FTS3 and FTS4, SQLite can check the rest: `PRAGMA integrity_check('name_of_the_virtual_table')`.
-- FTS5 with a tokenizer that an application defined, or with text that depends on the version of SQLite: some
+- The contents of virtual tables whose module only an application has. The ordinary tables behind them are checked.
+- Full-text search with a tokenizer that an application defined, or with text that depends on the version of SQLite: some
   floating-point numbers, and half a character in UTF-16
 - R-Trees whose own tables have triggers, which SQLite never creates
-- Values of expressions with functions other than `abs`, `coalesce`, `glob`, `hex`, `ifnull`, `iif`, `instr`, `json_extract`,
-  `json_valid`, `length`, `like`, `likely`, `lower`, `ltrim`, `max`, `min`, `nullif`, `replace`, `round`, `rtrim`, `sign`, `substr`,
-  `trim`, `typeof`, `upper`, and the operators `->` and `->>`, or that turn floating-point numbers or blobs into text
+- Values of expressions with some functions. Those that are computed are `abs`, `ceil`, `char`, `coalesce`, `concat`, `concat_ws`,
+  `date`, `datetime`, `floor`, `format`, `glob`, `hex`, `ifnull`, `iif`, `instr`, `json`, `json_array_length`, `json_extract`, `json_type`,
+  `json_valid`, `julianday`, `length`, `like`, `likely`, `lower`, `ltrim`, `max`, `min`, `mod`, `nullif`, `octet_length`, `pi`, `printf`,
+  `quote`, `replace`, `round`, `rtrim`, `sign`, `sqrt`, `strftime`, `substr`, `time`, `trim`, `trunc`, `typeof`, `unhex`, `unicode`,
+  `unixepoch`, `upper`, `zeroblob`, and the operators `->` and `->>`. Missing are above all `sin`, `exp` and the like, and the
+  functions that build JSON.
+- Floating-point numbers or blobs that become text
 - Results that depend on the version of SQLite. For example, `round(2.675, 2)` is too close to the middle, JSON must be in
   the strict form of [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259) and not JSON5, and `json_extract` can have
-  only one path. Versions before 3.31, of 2020, were not looked at; they differ for integers beyond 2<sup>53</sup> and a few others
+  only one path. For dates, that is a day such as February 30, a time such as 24:00, more than three digits after the
+  seconds, and the changes that newer versions added. `printf` can have only `%d`, `%5d`, `%05d`, `%s` and `%%`. Versions before 3.31, of 2020, were not looked at; they differ for integers beyond 2<sup>53</sup> and a few others
 - Functions and collations that an application defined. SQLite's command line cannot check those either.
 - Text with NUL characters in columns where that matters
 - Defaults and expressions with numbers that not every version of SQLite rounds the same way: integers beyond 64 bits,
@@ -159,13 +182,14 @@ collection of damaged databases that its developers keep from fuzzing. Then it c
 
 | SQLite | sqlite-parcheck | Databases |
 |---|---|---|
-| damaged | damaged | 14,574 |
+| damaged | damaged | 15,138 |
 | damaged | refused, for example as "not a SQLite database" | 1,387 |
-| damaged | could not be checked completely | 1,122 |
-| sound | sound | 15,900 |
+| damaged | could not be checked completely | 557 |
+| sound | sound | 16,638 |
 | sound, but SQLite itself fails with it later | damaged | 9 |
+| sound, but a full-text search misses words, or the index was damaged on purpose | damaged | 36 |
 | sound | could not be checked completely | 88 |
-| sound | virtual tables not checked | 1,535 |
+| sound | virtual tables not checked | 762 |
 | sound | an unused page, which SQLite's tests had set aside for locks | 37 |
 | | **Differ** | **0** |
 
@@ -191,6 +215,16 @@ not find a word, cannot change the table, makes another index from the same text
 rows named here is deleted. For the other 41, a second look at the index, written separately for the test, confirms it.
 Other tests compare 18,818 definitions of such tables, and 34,551 changes of the numbers in the list of an index's parts.
 
+FTS3 and FTS4 are tested in the same way. In a run with 8,038 damaged files, both programs called 5,057 damaged and 1,769
+sound, and this one could not check 11 completely. Another 1,016 were damaged only for this program, and none only for
+SQLite. For each of the 1,016, SQLite itself proves the damage. For the other 185, only this program noticed that the
+index no longer fits the text, but no search went wrong yet.
+Some 40,000 definitions are understood as SQLite does. Another 1,090 files came from five versions of SQLite between
+3.6.23, of 2010, and 3.35.
+
+For foreign keys, `PRAGMA foreign_key_check` decides. In 30,000 random databases with keys of all kinds, types, collations
+and encodings, both programs listed the same rows each time. In 1,000 of them, this one could not judge some of the rows.
+
 **4. All combinations.** Chance rarely hits the one value that matters. So these tests leave nothing out within some
 limits: every value of each number in the page headers of a small database, of each byte at the start of a cell, and of
 each byte of the file header; all records of up to four bytes, from 13 bytes that mean something there; all ways to
@@ -211,7 +245,7 @@ For databases that a crash left in the middle of a transaction, SQLite undoes it
 this program saw before, byte by byte. That held for more than 90,000 rollback journals, most of them damaged.
 
 **5. Older versions of SQLite.** A value counts as certain only if every version gets the same.
-[`tests/versions/run.sh`](tests/versions/run.sh) computes almost a million expressions with nine older versions, from
+[`tests/versions/run.sh`](tests/versions/run.sh) computes more than a million expressions with nine older versions, from
 3.31 to 3.50, each built twice: with floating-point numbers as on most PCs, and as on other machines. There is no
 difference. This found several cases in which the versions do not agree, two of them in version 0.1.0 of this program,
 and which are now reported as not verified.
@@ -276,6 +310,10 @@ FUZZ_SEED=42 FUZZ_ROUNDS=20000 SCHEMA_ROUNDS=2000 EXPR_ROUNDS=500000 GRAMMAR_DEP
   counts the entries and overlooks that. It also overlooks nodes of the wrong size, which it cannot read later. This
   program reports both. It also reports coordinates that are not a number, with which searches miss rows, and nodes above
   the leaves without anything below them, to which no row can be added. The tests let SQLite use the R-Tree to confirm it.
+- `WITHOUT ROWID` tables whose rows have more values than there are columns, all of which are in the key. SQLite's check does
+  not mind, but `VACUUM` can fail with them, and so does copying the rows.
+- In an FTS3 or FTS4 index, SQLite's check adds up a weak checksum, and overlooks damage that cancels out, wrong counts of
+  words, and more. The tests confirm it by searching for every word before and after SQLite has built the index anew.
 - In an FTS5 index, SQLite's check overlooks some pages on which a search does not find the words, and damage in entries
   that a newer part of the index replaces. The tests confirm it by searching for every word, also in each part alone.
 - The same goes for changed names and types in the schema, such as `T` for `t` in the column `tbl_name`. SQLite's check

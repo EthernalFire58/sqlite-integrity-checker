@@ -1,5 +1,6 @@
 //! Functions of SQLite, as far as their results do not depend on its version.
 
+use crate::date;
 use crate::expr::{Affinity, Func, Unsure, apply, apply_affinity, is_inf, numeric};
 use crate::json::{self, Step};
 use crate::value::{Coll, Encoding, Val, compare};
@@ -25,10 +26,27 @@ pub fn call<'a>(f: Func, args: &[Val<'a>], coll: &Coll, enc: Encoding) -> Result
     if f == Func::Replace {
         return replace(args, enc);
     }
+    match (f, args) {
+        (Func::Date | Func::Time | Func::DateTime | Func::JulianDay | Func::UnixEpoch | Func::StrFTime, _) => {
+            return date::call(f, args, enc);
+        }
+        (Func::Quote, [v]) => return text(&quote(v, enc)?),
+        (Func::Format, _) => return format(args, enc)?.map_or(Ok(Val::Null), |s| text(&s)),
+        (Func::Concat, _) => return text(&join("", args, enc)?),
+        (Func::ConcatWs, [by, rest @ ..]) => {
+            return if by.is_null() { Ok(Val::Null) } else { text(&join(&plain(by, enc)?, rest, enc)?) };
+        }
+        (Func::Pi, _) => return Ok(Val::Real(std::f64::consts::PI)),
+        _ => {}
+    }
     if args.iter().any(Val::is_null) {
         let unsure = match f {
             // Broken JSON is an error even so.
-            Func::JsonExtract | Func::JsonValue | Func::JsonPart => !args[0].is_null(),
+            Func::JsonExtract | Func::JsonValue | Func::JsonPart | Func::JsonType | Func::JsonArrayLength => {
+                !args[0].is_null()
+            }
+            // This stands for a number.
+            Func::Char | Func::ZeroBlob => true,
             // It was 0 before.
             Func::JsonValid => true,
             _ => false,
@@ -94,6 +112,75 @@ pub fn call<'a>(f: Func, args: &[Val<'a>], coll: &Coll, enc: Encoding) -> Result
             // Some versions are less strict than others.
             json::valid(&plain(&args[0], enc)?).map(|_| Val::Int(1)).ok_or(Unsure)
         }
+        (Func::Json, [Val::Text(_)]) => text(&json::minified(json::valid(&plain(&args[0], enc)?).ok_or(Unsure)?)),
+        (Func::JsonType | Func::JsonArrayLength, [Val::Text(_), rest @ ..]) => {
+            let s = plain(&args[0], enc)?;
+            let all = json::valid(&s).ok_or(Unsure)?;
+            let path = match rest.first() {
+                None => "$".into(),
+                Some(p @ Val::Text(_)) => plain(p, enc)?,
+                Some(_) => return Err(Unsure),
+            };
+            match json::find(all, &json::path(&path).ok_or(Unsure)?).ok_or(Unsure)? {
+                None => Ok(Val::Null),
+                Some(v) if f == Func::JsonType => text(json::kind(v)),
+                Some(v) => Ok(Val::Int(json::elements(v) as i64)),
+            }
+        }
+        (Func::Unicode, [v]) => Ok(plain(v, enc)?.chars().next().map_or(Val::Null, |c| Val::Int(u32::from(c).into()))),
+        (Func::Char, _) => {
+            let char = |v: &Val| match v {
+                Val::Int(n @ 1..) => {
+                    char::from_u32(u32::try_from(*n).ok()?).filter(|c| !['\u{fffe}', '\u{ffff}'].contains(c))
+                }
+                _ => None,
+            };
+            text(&args.iter().map(char).collect::<Option<String>>().ok_or(Unsure)?)
+        }
+        (Func::OctetLength, [v]) => match v {
+            Val::Text(t) if enc != Encoding::Utf8 && t.len() % 2 == 1 => Err(Unsure),
+            Val::Text(t) | Val::Blob(t) => Ok(Val::Int(t.len() as i64)),
+            v => Ok(Val::Int(plain(v, enc)?.len() as i64 * if enc == Encoding::Utf8 { 1 } else { 2 })),
+        },
+        (Func::Unhex, [v]) => {
+            let s = plain(v, enc)?;
+            let digit = |c: u8| char::from(c).to_digit(16).map(|d| d as u8);
+            let (pairs, rest) = s.as_bytes().as_chunks::<2>();
+            let bytes: Option<Vec<u8>> = pairs.iter().map(|[a, b]| Some(digit(*a)? << 4 | digit(*b)?)).collect();
+            Ok(bytes.filter(|_| rest.is_empty()).map_or(Val::Null, |b| Val::Blob(b.into())))
+        }
+        (Func::ZeroBlob, [Val::Int(n @ 0..=0xffff)]) => Ok(Val::Blob(vec![0; *n as usize].into())),
+        (Func::Ceil | Func::Floor | Func::Trunc | Func::Sqrt | Func::Mod, [v, rest @ ..]) => {
+            // Text counts only if all of it is a number.
+            let number = |v: &Val<'a>| match v {
+                Val::Text(t) if is_inf(&enc.decode(t)) => Err(Unsure),
+                v => apply_affinity(v.clone(), Affinity::Numeric, enc),
+            };
+            let of = |v: &Val| match v {
+                Val::Int(i) => Some(*i as f64),
+                Val::Real(r) => Some(*r),
+                _ => None,
+            };
+            let (a, b) = (number(v)?, rest.first().map(number).transpose()?);
+            let whole = matches!(v, Val::Real(_)) || matches!(&a, Val::Real(_));
+            // A text such as '1.0' is a floating-point number, but not in all places here.
+            if matches!((v, &a), (Val::Text(t), Val::Int(_)) if enc.decode(t).iter().any(|c| b".eE".contains(c))) {
+                return Err(Unsure);
+            }
+            let Some(x) = of(&a) else { return Ok(Val::Null) };
+            let r = match (f, &b) {
+                (Func::Sqrt, _) => x.sqrt(),
+                (Func::Mod, Some(b)) => match of(b) {
+                    Some(y) => x % y,
+                    None => return Ok(Val::Null),
+                },
+                _ if !whole => return Ok(a),
+                (Func::Ceil, _) => x.ceil(),
+                (Func::Floor, _) => x.floor(),
+                _ => x.trunc(),
+            };
+            Ok(if r.is_nan() { Val::Null } else { Val::Real(r) })
+        }
         (Func::JsonExtract | Func::JsonValue | Func::JsonPart, [Val::Text(_), place]) => {
             let s = plain(&args[0], enc)?;
             let all = json::valid(&s).ok_or(Unsure)?;
@@ -121,6 +208,64 @@ pub fn call<'a>(f: Func, args: &[Val<'a>], coll: &Coll, enc: Encoding) -> Result
         }
         _ => Err(Unsure),
     }
+}
+
+/// As a literal.
+fn quote(v: &Val, enc: Encoding) -> Result<String, Unsure> {
+    let s = match v {
+        v if v.is_null() => "NULL".into(),
+        Val::Blob(_) => format!("X'{}'", hex(v, enc)?),
+        Val::Text(_) => format!("'{}'", plain(v, enc)?.replace('\'', "''")),
+        // Integers stayed integers before.
+        _ => return Err(Unsure),
+    };
+    if s.len() > LONGEST { Err(Unsure) } else { Ok(s) }
+}
+
+/// All that are not NULL.
+fn join(by: &str, args: &[Val], enc: Encoding) -> Result<String, Unsure> {
+    let parts: Result<Vec<_>, _> = args.iter().filter(|v| !v.is_null()).map(|v| plain(v, enc)).collect();
+    let parts = parts?;
+    // Old versions leave out what is between empty texts.
+    if !by.is_empty() && parts.iter().any(String::is_empty) {
+        return Err(Unsure);
+    }
+    let s = parts.join(by);
+    if s.len() > LONGEST { Err(Unsure) } else { Ok(s) }
+}
+
+/// `printf()` with the simplest formats: `%d`, also with a width as in `%5d` and `%05d`, `%s` and `%%`.
+fn format(args: &[Val], enc: Encoding) -> Result<Option<String>, Unsure> {
+    let (how, args) = args.split_first().ok_or(Unsure)?;
+    if how.is_null() {
+        return Ok(None);
+    }
+    let how = plain(how, enc)?;
+    let (mut out, mut rest, mut args) = (String::new(), how.as_str(), args.iter());
+    while let Some((before, after)) = rest.split_once('%') {
+        out.push_str(before);
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        let (width, after) = after.split_at(digits);
+        let kind = after.chars().next().filter(char::is_ascii).ok_or(Unsure)?;
+        rest = &after[1..];
+        match (kind, width) {
+            ('%', "") => out.push('%'),
+            ('s', "") => out.push_str(&plain(args.next().filter(|v| !v.is_null()).ok_or(Unsure)?, enc)?),
+            ('d', _) if width.len() < 4 => {
+                let Some(Val::Int(n)) = args.next() else { return Err(Unsure) };
+                let zeros = width.starts_with('0');
+                let width = if width.is_empty() { 0 } else { width.parse().map_err(|_| Unsure)? };
+                out.push_str(&if zeros { format!("{n:0width$}") } else { format!("{n:width$}") });
+            }
+            _ => return Err(Unsure),
+        }
+        if out.len() > LONGEST {
+            return Err(Unsure);
+        }
+    }
+    // An empty result is NULL for some versions.
+    out.push_str(rest);
+    if out.is_empty() || out.len() > LONGEST { Err(Unsure) } else { Ok(Some(out)) }
 }
 
 /// Of text, the bytes in the encoding of the database.
@@ -350,6 +495,165 @@ mod tests {
     fn rounds() -> usize {
         std::env::var("EXPR_ROUNDS").map_or(20_000, |s| s.parse().unwrap())
     }
+
+    const TIMES: &str = "'2024-02-29'|'2024-01-31 12:34:56'|'1999-12-31T23:59:59.999'|'0000-01-01'|'9999-12-31 23:59'|\
+        '2023-02-29'|'2023-04-31'|'2024-13-01'|'2024-00-10'|'2024-01-00'|'2024-1-1'|'12:34'|'12:34:56.7'|'24:00'|'23:60'|\
+        '2024-06-15 08:09:10.12+02:00'|'2024-06-15 08:09Z'|'2024-06-15 08:09 -11:30 '|'08:09+01:00'|'2024-06-15 '|\
+        '2024-06-15T'|' 2024-06-15'|'2024-06-15x'|'2024-06-15 08'|'2024-06-15 08:09:10.12345'|'-0044-03-15'|'now'|'NOW'|\
+        'subsec'|'2460000.5'|'2460000.25x'|2460000.5|2460000|0|1|-1|5373484.4|5373484.5|1700000000|1700000000.5|-62167219200|\
+        1700000000.1234|253402300799|253402300800|'1700000000'|NULL|''|'abc'|x'323032342d30312d3031'|1e300|'2024'|\
+        '2024-06-15 08:09:10+15:00'|'2024-06-15 08:09:10 z'|'2024-06-15  08:09'|'2024-06-15 08:09:'|0.5|1.23456789";
+    const CHANGES: &str = "'unixepoch'|'UnixEpoch'|'+1 day'|'-1 days'|'1 DAY'|'+0.5 day'|'+1 month'|'-1 months'|'+13 months'|\
+        '-14 month'|'+1 year'|'-100 years'|'+9000 years'|'-3000 years'|'+1.5 months'|'+90 minutes'|'-1 hour'|'+1.25 seconds'|\
+        '+0.0005 seconds'|'+1.0015 seconds'|'-0.0015 seconds'|'start of day'|'start of month'|'start of year'|'Start Of Month'|'start of week'|\
+        'weekday 0'|'weekday 3'|'weekday 6'|'weekday 7'|'weekday x'|'+01:30'|'-01:30:15'|'01:30:15.250'|'+25:00'|\
+        '+0001-02-03'|'localtime'|'utc'|'auto'|'julianday'|'subsec'|'floor'|'ceiling'|'end of month'|NULL|''|'foo'|\
+        ' +1 day'|'+1 day '|'+1  day'|'+ 1 day'|'+1day'|'day'|'+x days'|'.5 days'|'+1e2 days'|1|'+1 da'|'+1 dayss'|\
+        '+1'|'+123456789012 seconds'|'-123456 days'|'+0.1 days'|'+1 fortnight'|'0 days'|'-0 days'";
+
+    #[test]
+    fn dates() {
+        let mut all = vec![];
+        let functions = ["date", "time", "datetime", "julianday", "unixepoch"];
+        let calls = |args: &str| {
+            let formats = ["%d %f %H %j %m %M %s %S %w %W %Y %%", "x", "", "%", "%J", "%e", "\u{e9}%Y\u{1f600}"];
+            let mut out: Vec<_> = functions.iter().map(|f| format!("{f}({args})")).collect();
+            out.extend(formats.iter().map(|f| format!("strftime('{f}', {args})")));
+            out
+        };
+        for t in TIMES.split('|') {
+            all.extend(calls(t));
+            for a in CHANGES.split('|') {
+                all.extend(calls(&format!("{t}, {a}")));
+                all.extend(CHANGES.split('|').map(|b| format!("datetime({t}, {a}, {b})")));
+            }
+        }
+        all.push("strftime(NULL, 'now')".into());
+        let certain = compare_all("dates", &all);
+        assert!(certain > all.len() / 3, "{certain} of {}", all.len());
+
+        // Every day of some years, and what is around the days that calendars get wrong.
+        let mut all = vec![];
+        for year in
+            ["0000", "0001", "0004", "0100", "0400", "1582", "1900", "1970", "1999", "2000", "2023", "2024", "9999"]
+        {
+            for month in 1..=12 {
+                for day in 1..=31 {
+                    let t = format!("'{year}-{month:02}-{day:02}'");
+                    all.push(format!("strftime('%Y-%m-%d %j %w %W %s', {t})"));
+                    all.push(format!("date({t}, '+1 month')"));
+                    all.push(format!("date({t}, '-1 year', 'weekday 2')"));
+                    all.push(format!("julianday({t}, '-1 day')"));
+                }
+            }
+        }
+        let certain = compare_all("days", &all);
+        assert!(certain > all.len() * 9 / 10, "{certain} of {}", all.len());
+
+        let mut r = Rng(0x5eed_da7e_0123_4567);
+        let mut all = vec![];
+        let changes: Vec<_> = CHANGES.split('|').collect();
+        for _ in 0..rounds() {
+            let t = match r.below(5) {
+                0 => format!("{}", r.below(5_373_485)),
+                1 => format!("{}.{}", r.below(5_373_485), r.below(100_000)),
+                2 => format!("{}, 'unixepoch'", r.below(1 << 32) as i64 - r.below(1 << 33) as i64),
+                3 => format!("{}.{}, 'unixepoch'", r.below(1 << 31), r.below(1000)),
+                _ => {
+                    let day = format!("{:04}-{:02}-{:02}", r.below(10_000), r.below(13), r.below(32));
+                    let time = format!("{:02}:{:02}:{:02}.{:03}", r.below(24), r.below(60), r.below(60), r.below(1000));
+                    let length = [0, 5, 8, 10, 11, 12][r.below(6)];
+                    format!("'{day}{}{}'", r.pick(&[" ", "T"]), &time[..length])
+                }
+            };
+            let mut args = t;
+            for _ in 0..r.below(4) {
+                let n = r.below(1000);
+                let unit = r.pick(&["day", "hours", "minute", "seconds", "months", "year"]);
+                args += &match r.below(5) {
+                    0 | 1 => format!(", '{}{n} {unit}'", r.pick(&["", "+", "-"])),
+                    2 => format!(", '{}{n}.{} {unit}'", r.pick(&["", "+", "-"]), r.below(1000)),
+                    _ => format!(", {}", r.pick(&changes)),
+                };
+            }
+            all.push(match r.below(4) {
+                0 => format!("strftime('%Y-%m-%d %H:%M:%f %j %w %W %s', {args})"),
+                1 => format!("strftime('%s.%f', {args})"),
+                _ => format!("{}({args})", r.pick(&functions)),
+            });
+        }
+        let certain = compare_all("times", &all);
+        assert!(certain > all.len() / 3, "{certain} of {}", all.len());
+    }
+
+    /// All others, with all values.
+    #[test]
+    fn more_functions() {
+        let v = values();
+        let mut all = vec!["pi()".to_string(), "char()".into(), "printf('%%')".into()];
+        let one = "unicode char quote octet_length unhex zeroblob ceil ceiling floor trunc sqrt json json_type json_array_length \
+            concat printf format";
+        for f in one.split_whitespace() {
+            all.extend(v.iter().map(|a| format!("{f}({a})")));
+        }
+        for f in ["mod", "concat", "concat_ws", "char", "json_type"] {
+            all.extend(v.iter().flat_map(|a| v.iter().map(move |b| format!("{f}({a}, {b})"))));
+        }
+        for f in ["concat", "concat_ws"] {
+            all.extend(v.iter().flat_map(|a| v.iter().map(move |b| format!("{f}(', ', {a}, {b})"))));
+        }
+        for f in [
+            "%d", "%5d", "%05d", "%2d", "%-5d", "%+d", "%s", "%10s", "%s|", "%.2f", "%x", "%i", "%1d%%", "%", "%%%d",
+            "x%dx%%",
+        ] {
+            all.extend(v.iter().map(|a| format!("printf('{f}', {a})")));
+            all.push(format!("printf('{f}')"));
+        }
+        all.push("printf('%04d-%02d-%s', 24, 7, 'x')".into());
+        for n in [
+            1, 127, 128, 255, 0x7ff, 0x800, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0xfffd, 0xfffe, 0xffff, 0x10000, 0x10ffff,
+            0x110000,
+        ] {
+            all.push(format!("char({n})"));
+            all.push(format!("unicode(char(65, {n}, 66))"));
+            all.push(format!("unicode(char({n}))"));
+            all.push(format!("quote(char({n}))"));
+        }
+        assert_eq!(compare_all("more", &all), MORE);
+        let paths = ["$", "$.a", "$.b", "$[1]", "$.a[#-1]", "a", "$.c.d"];
+        let documents = [
+            "{\"a\":[1,2.5,\"x\"],\"b\":null}",
+            "[1,[2, 3],{}]",
+            "[]",
+            "{}",
+            " [ 1 , 2 ] ",
+            "\"x\"",
+            "1",
+            "-1.5e3",
+            "true",
+            "false",
+            "null",
+            "{\"c\":{\"d\":[[],[[]]]}}",
+            "[1,]",
+            "{a:1}",
+            "1 2",
+            "[\"\\u00e9\", \"\u{e9}\"]",
+            "{\"a\" : 1 , \"b\" : [ ] }",
+            "1E5",
+            "[-0]",
+            "\"1.5\"",
+        ];
+        let calls = |d: &&str| {
+            let one = ["json", "json_type", "json_array_length"].map(|f| format!("{f}('{d}')"));
+            let two =
+                paths.iter().flat_map(|p| ["json_type", "json_array_length"].map(|f| format!("{f}('{d}', '{p}')")));
+            one.into_iter().chain(two).collect::<Vec<_>>()
+        };
+        let all: Vec<_> = documents.iter().flat_map(calls).collect();
+        assert!(compare_all("documents", &all) > all.len() / 2);
+    }
+
+    const MORE: usize = 22_723;
 
     /// Numbers as they occur, and those next to the middle between two results.
     #[test]

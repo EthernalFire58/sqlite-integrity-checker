@@ -25,6 +25,9 @@ pub struct Order {
     pub fields: Option<usize>,
     /// Whether they may have more.
     pub more: bool,
+    /// For tables: how many they may have, if all of them are sorted. With more, SQLite cannot copy an entry, so that
+    /// `VACUUM` can fail. Its own check does not notice this.
+    pub most: Option<usize>,
     /// For tables: from where SQLite takes the parts of the previous key before it compares them, and
     /// whether it turns them into floating-point numbers. If a column is in the key twice, that is its
     /// first copy.
@@ -416,6 +419,11 @@ impl<V: Visit> Walk<'_, V> {
             && (rec.len() < o.parts.len() || !o.more && o.fields.is_some_and(|n| n != rec.len()))
         {
             return Err(format!("wrong number of values ({}) in entry", rec.len()));
+        }
+        if let Kind::Index(Order { most: Some(n), .. }) = self.kind
+            && rec.len() > *n
+        {
+            return Err(format!("too many values ({}) in entry", rec.len()));
         }
         Ok((rowid, at.max(start + 4)))
     }

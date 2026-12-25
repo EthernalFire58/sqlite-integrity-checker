@@ -1,4 +1,4 @@
-# Tests of the tests: breaks the program in some 2,900 ways, one at a time, and lists those that no
+# Tests of the tests: breaks the program in some 3,500 ways, one at a time, and lists those that no
 # test noticed.
 name: Mutation tests
 on:

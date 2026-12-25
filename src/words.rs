@@ -1,6 +1,7 @@
-//! Splits text into words exactly as the tokenizers of SQLite's FTS5 do, including what they do with invalid UTF-8.
+//! Splits text into words exactly as the tokenizers of SQLite's full-text search do, including what they do with invalid
+//! UTF-8. Those of FTS3 and FTS4 have the same names as those of FTS5, but differ in many details.
 
-use crate::unicode::{BASE, BLOCKS, CATEGORIES, MARKED, OFFSETS, RANGES, UPPER};
+use crate::unicode::{BASE, BLOCKS, CATEGORIES, MARKED, OFFSETS, RANGES, SEPARATORS, UPPER};
 
 /// Longer words are left alone by `porter`.
 const MAX_STEM: usize = 64;
@@ -25,6 +26,8 @@ enum Marks {
 }
 
 struct Unicode {
+    /// Whether this is the tokenizer of FTS3 and FTS4.
+    old: bool,
     ascii: [bool; 128],
     categories: [bool; 32],
     /// Characters that are treated differently than their category.
@@ -34,7 +37,8 @@ struct Unicode {
 
 pub struct Words {
     base: Base,
-    porter: bool,
+    /// What makes the stem of a word.
+    stem: Option<fn(&mut Vec<u8>)>,
 }
 
 /// Why there are no [`Words`].
@@ -64,7 +68,32 @@ impl Words {
         let known = *known.ok_or_else(|| Refused::Unknown(String::from_utf8_lossy(name).into_owned()))?;
         let (options, rest) = options.as_chunks::<2>();
         let base = if rest.is_empty() { Self::base(known, options) } else { None };
-        Ok(Words { base: base.ok_or(Refused::BadOptions)?, porter: stems > 0 })
+        Ok(Words { base: base.ok_or(Refused::BadOptions)?, stem: (stems > 0).then_some(stem) })
+    }
+
+    /// The parameters of `tokenize` in FTS3 and FTS4, which split them in another way, and take these names literally.
+    pub fn old(args: &[Vec<u8>]) -> Result<Words, Refused> {
+        let (name, options) = args.split_first().map_or((&b""[..], &[][..]), |(n, o)| (n, o));
+        let letters = std::array::from_fn(|i| (i as u8).is_ascii_alphanumeric());
+        let mut stem: Option<fn(&mut Vec<u8>)> = None;
+        let base = match name {
+            b"simple" => {
+                // The first parameter means nothing.
+                match options.get(1) {
+                    None => Some(Base::Ascii(letters)),
+                    Some(s) => s.is_ascii().then(|| Base::Ascii(std::array::from_fn(|i| !s.contains(&(i as u8))))),
+                }
+            }
+            b"porter" => {
+                let mut chars = letters;
+                chars[usize::from(b'_')] = true;
+                stem = Some(old_stem);
+                Some(Base::Ascii(chars))
+            }
+            b"unicode61" => Unicode::old(options).map(|u| Base::Unicode61(Box::new(u))),
+            n => return Err(Refused::Unknown(String::from_utf8_lossy(n).into_owned())),
+        };
+        Ok(Words { base: base.ok_or(Refused::BadOptions)?, stem })
     }
 
     fn base(name: &str, options: &[[Vec<u8>; 2]]) -> Option<Base> {
@@ -103,7 +132,7 @@ impl Words {
     /// Calls `f` with each word of the text. `buf` is only there to be used again.
     pub fn each(&self, text: &[u8], buf: &mut Vec<u8>, mut f: impl FnMut(&[u8])) {
         let mut f = |word: &mut Vec<u8>| {
-            if self.porter {
+            if let Some(stem) = self.stem {
                 stem(word);
             }
             f(word);
@@ -158,7 +187,7 @@ impl Unicode {
             at = end;
         }
         ascii[0] = false;
-        let mut u = Unicode { ascii, categories, exceptions: vec![], marks: Marks::One };
+        let mut u = Unicode { old: false, ascii, categories, exceptions: vec![], marks: Marks::One };
         for (k, mut v) in options {
             let word = match &k[..] {
                 b"remove_diacritics" => {
@@ -183,8 +212,33 @@ impl Unicode {
         Some(u)
     }
 
+    fn old(options: &[Vec<u8>]) -> Option<Unicode> {
+        let mut u =
+            Unicode { old: true, ascii: [false; 128], categories: [false; 32], exceptions: vec![], marks: Marks::One };
+        for o in options {
+            let (word, mut rest) = if let Some(m) = o.strip_prefix(b"remove_diacritics=") {
+                u.marks = marks(m)?;
+                continue;
+            } else if let Some(r) = o.strip_prefix(b"tokenchars=") {
+                (true, r)
+            } else {
+                (false, o.strip_prefix(b"separators=")?)
+            };
+            while !rest.is_empty() {
+                let c = read(&mut rest);
+                if is_old_letter(c) != word && !is_mark(c) {
+                    u.exceptions.push(c);
+                }
+            }
+        }
+        u.exceptions.sort_unstable();
+        u.ascii = std::array::from_fn(|i| u.is_word(i as u32));
+        Some(u)
+    }
+
     fn is_word(&self, c: u32) -> bool {
-        self.categories[category(c)] != (!self.exceptions.is_empty() && self.exceptions.binary_search(&c).is_ok())
+        let usual = if self.old { is_old_letter(c) } else { self.categories[category(c)] };
+        usual != (!self.exceptions.is_empty() && self.exceptions.binary_search(&c).is_ok())
     }
 
     fn each(&self, text: &[u8], buf: &mut Vec<u8>, mut f: impl FnMut(&mut Vec<u8>)) {
@@ -208,6 +262,8 @@ impl Unicode {
                     buf.clear();
                 }
                 match fold(c, self.marks) {
+                    // There, these count as negative numbers.
+                    c if yes && self.old && c >= 1 << 31 => buf.push(c as u8),
                     c if yes && c != 0 => write(c, buf),
                     _ => {}
                 }
@@ -271,6 +327,15 @@ fn is_mark(c: u32) -> bool {
 /// The place of the last entry that is not above `key`.
 fn last<T>(list: &[T], above: impl Fn(&T) -> bool) -> Option<usize> {
     list.partition_point(|x| !above(x)).checked_sub(1)
+}
+
+/// Whether it belongs to words in FTS3 and FTS4.
+fn is_old_letter(c: u32) -> bool {
+    if c < 128 {
+        return (c as u8).is_ascii_alphanumeric();
+    }
+    let i = last(&SEPARATORS, |&s| s >> 10 > c).unwrap_or(0);
+    c >= 1 << 22 || c >= (SEPARATORS[i] >> 10) + (SEPARATORS[i] & 0x3ff)
 }
 
 fn category(c: u32) -> usize {
@@ -490,6 +555,86 @@ fn stem(word: &mut Vec<u8>) {
     }
 }
 
+/// The same for FTS3 and FTS4, which stick to the rules more closely. They also shorten words that they have none for.
+fn old_stem(word: &mut Vec<u8>) {
+    let n = word.len();
+    if !(3..=20).contains(&n) || !word.iter().all(u8::is_ascii_lowercase) {
+        let keep = if word.iter().any(u8::is_ascii_digit) { 3 } else { 10 };
+        if n > 2 * keep {
+            word.drain(keep..n - keep);
+        }
+        return;
+    }
+    let cut = |word: &mut Vec<u8>, n: usize| word.truncate(word.len() - n);
+    // For each letter, whether it is a consonant.
+    let consonants = |stem: &[u8]| -> Vec<bool> {
+        let next = |last: &mut bool, &c: &u8| {
+            *last = !is_vowel(c, *last);
+            Some(*last)
+        };
+        stem.iter().scan(false, next).collect()
+    };
+    let has_vowel = |stem: &[u8]| consonants(stem).contains(&false);
+    if word.ends_with(b"sses") || word.ends_with(b"ies") {
+        cut(word, 2);
+    } else if word.ends_with(b"s") && !word.ends_with(b"ss") {
+        cut(word, 1);
+    }
+    let mut shorter = false;
+    if word.ends_with(b"eed") {
+        if measure(&word[..word.len() - 3]) > 0 {
+            cut(word, 1);
+        }
+    } else if let Some(end) = [&b"ing"[..], b"ed"].iter().find(|e| word.ends_with(e))
+        && has_vowel(&word[..word.len() - end.len()])
+    {
+        cut(word, end.len());
+        shorter = true;
+    }
+    if shorter {
+        let last = word[word.len() - 1];
+        if [&b"at"[..], b"bl", b"iz"].iter().any(|e| word.ends_with(e)) {
+            word.push(b'e');
+        } else if word.len() > 1
+            && word[word.len() - 2] == last
+            && consonants(word).ends_with(&[true])
+            && !b"lsz".contains(&last)
+        {
+            cut(word, 1);
+        } else if measure(word) == 1 && short_end(word) {
+            word.push(b'e');
+        }
+    }
+    if let Some((b'y', stem)) = word.split_last()
+        && has_vowel(stem)
+    {
+        cut(word, 1);
+        word.push(b'i');
+    }
+    for rules in [STEP_2, STEP_3] {
+        if let Some((end, other)) = rules.iter().find(|r| word.ends_with(r.0))
+            && measure(&word[..word.len() - end.len()]) > 0
+        {
+            cut(word, end.len());
+            word.extend_from_slice(other);
+        }
+    }
+    if let Some(end) = STEP_4.iter().find(|e| word.ends_with(e)) {
+        let stem = &word[..word.len() - end.len()];
+        if measure(stem) > 1 && (*end != b"ion" || stem.last().is_some_and(|c| b"st".contains(c))) {
+            cut(word, end.len());
+        }
+    }
+    if let Some((b'e', stem)) = word.split_last()
+        && (measure(stem) > 1 || measure(stem) == 1 && !short_end(stem))
+    {
+        cut(word, 1);
+    }
+    if word.ends_with(b"ll") && measure(word) > 1 {
+        cut(word, 1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,6 +793,10 @@ mod tests {
             })
             .collect();
         use rayon::prelude::*;
+        // Text with a NUL ends there, before a tokenizer sees it.
+        let whole: Vec<_> = texts.iter().filter(|t| !t.contains(&0)).cloned().collect();
+        let words: Vec<_> = OLD_TOKENIZERS.par_iter().map(|t| compare_old(t, &whole)).collect();
+        assert!(words.iter().enumerate().all(|(i, n)| if i < 12 { *n > 2000 } else { *n == 0 }), "{words:?}");
         let words: Vec<_> = TOKENIZERS.par_iter().map(|t| compare(t, &texts)).collect();
         // Nothing is a letter if there are no categories.
         let some = |i| i < 20 && i != 9;
@@ -674,7 +823,68 @@ mod tests {
             .map(|t| compare(t, &texts))
             .collect();
         assert!(words.iter().all(|n| *n > 1_100_000), "{words:?}");
+        let words: Vec<_> = OLD_TOKENIZERS[4..9].par_iter().map(|t| compare_old(t, &texts)).collect();
+        assert!(words.iter().all(|n| *n > 1_100_000), "{words:?}");
     }
+
+    /// The words that the tokenizer of FTS3 finds.
+    fn theirs_old(args: &[&[u8]], texts: &[Vec<u8>]) -> Option<Vec<Vec<Vec<u8>>>> {
+        let c = Connection::open_in_memory().unwrap();
+        let list: Vec<_> = args.iter().map(|a| arg(a)).collect();
+        c.execute_batch(&format!("CREATE VIRTUAL TABLE t USING fts3tokenize({})", list.join(", "))).ok()?;
+        let mut q = c.prepare("SELECT CAST(token AS BLOB), position FROM t WHERE input = CAST(? AS TEXT)").unwrap();
+        let read = |t: &Vec<u8>| {
+            let words = q.query_map([t], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u32>(1)? as usize))).unwrap();
+            let check = |(i, w): (usize, rusqlite::Result<(Vec<u8>, usize)>)| {
+                let (word, at) = w.unwrap();
+                assert_eq!(i, at);
+                word
+            };
+            words.enumerate().map(check).collect()
+        };
+        Some(texts.iter().map(read).collect())
+    }
+
+    fn compare_old(args: &[&[u8]], texts: &[Vec<u8>]) -> usize {
+        let show = || args.iter().map(|a| arg(a)).collect::<Vec<_>>().join(" ");
+        let (ours, theirs) =
+            (Words::old(&args.iter().map(|a| a.to_vec()).collect::<Vec<_>>()), theirs_old(args, texts));
+        assert_eq!(ours.is_ok(), theirs.is_some(), "{}", show());
+        let (Ok(ours), Some(theirs)) = (ours, theirs) else { return 0 };
+        let (mut buf, mut n) = (vec![], 0);
+        for (t, expected) in texts.iter().zip(theirs) {
+            let mut found = vec![];
+            ours.each(t, &mut buf, |w| found.push(w.to_vec()));
+            assert_eq!(found, expected, "{}: {:?}", show(), String::from_utf8_lossy(t));
+            n += found.len();
+        }
+        n
+    }
+
+    const OLD_TOKENIZERS: &[&[&[u8]]] = &[
+        &[b"simple"],
+        &[b"simple", b"meaningless"],
+        &[b"simple", b"", b"xyz .7"],
+        &[b"simple", b"a", b"", b"b"],
+        &[b"porter"],
+        &[b"porter", b"meaningless"],
+        &[b"unicode61"],
+        &[b"unicode61", b"remove_diacritics=0"],
+        &[b"unicode61", b"remove_diacritics=2"],
+        &[b"unicode61", b"remove_diacritics=2", b"remove_diacritics=1"],
+        &[b"unicode61", b"tokenchars=-_\xe2\x98\x85\xcc\x81", b"separators=xX7\xc3\xa9\xc3\x9f"],
+        &[b"unicode61", b"separators=\xe2\x98\x85\xc3\xa9-a", b"tokenchars=\xe2\x98\x85\xc3\xa9-a--"],
+        // Refused.
+        &[b"Simple"],
+        &[b"nothing"],
+        &[b"simple", b"a", b"b\xc3\xa9"],
+        &[b"unicode61", b"remove_diacritics=3"],
+        &[b"unicode61", b"remove_diacritics=01"],
+        &[b"unicode61", b"remove_diacritics"],
+        &[b"unicode61", b"Tokenchars=a"],
+        &[b"unicode61", b"categories=L*"],
+        &[b"unicode61", b""],
+    ];
 
     #[test]
     fn stems() {
@@ -705,5 +915,8 @@ mod tests {
         // Longer words are left alone.
         texts.extend((55..70).map(|n| [&vec![b'a'; n][..], b"tional"].concat()));
         assert!(compare(&[b"porter", b"ascii"], &texts) > 30_000);
+        texts.push((b'a'..=b'z').flat_map(|a| (b'a'..=b'z').flat_map(move |b| [a, b, b, b' ', b, a, b' '])).collect());
+        texts.push((10..30).flat_map(|n| [&vec![b'a'; n][..], b"b ", &vec![b'c'; n], b"7 "].concat()).collect());
+        assert!(compare_old(&[b"porter"], &texts) > 30_000);
     }
 }
