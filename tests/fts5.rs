@@ -299,21 +299,9 @@ fn unusable(p: &std::path::Path, rows: &[i64]) -> Option<String> {
     }
     // Makes the index again from the text.
     if c.prepare("SELECT 1 FROM f_content").is_ok() {
-        type Place = (Vec<u8>, i64, String, i64);
-        let words = || -> rusqlite::Result<Vec<Place>> {
-            let c = Connection::open(p)?;
-            c.execute_batch("CREATE VIRTUAL TABLE temp.v USING fts5vocab(main, f, instance)")?;
-            let mut s =
-                c.prepare("SELECT term, doc, ifnull(col, ''), ifnull(offset, -1) FROM v ORDER BY 1, 2, 3, 4")?;
-            let row = |r: &rusqlite::Row| {
-                let word = r.get_ref(0)?.as_bytes_or_null()?.unwrap_or_default().to_vec();
-                Ok((word, r.get(1)?, r.get(2)?, r.get(3)?))
-            };
-            s.query_map([], row)?.collect()
-        };
-        let before = words().unwrap();
+        let before = all_entries(p);
         // Not possible if only a part of the text is there.
-        if c.execute_batch("INSERT INTO f(f) VALUES ('rebuild')").is_ok() && words().unwrap() != before {
+        if c.execute_batch("INSERT INTO f(f) VALUES ('rebuild')").is_ok() && all_entries(p) != before {
             return Some("the index did not have the words of the text".into());
         }
     }
@@ -354,8 +342,99 @@ fn first_pages(list: &[u8]) -> BTreeMap<i64, i64> {
     pages
 }
 
-/// The words that begin on a page.
-fn words_of(page: &[u8]) -> Vec<Vec<u8>> {
+/// A word and a row, and where the word is in it.
+type AllEntries = BTreeMap<(Vec<u8>, i64), Vec<u8>>;
+
+/// All words, and those of the indexes of prefixes, with the rows that have them and where. Written for this test, in the
+/// simplest way, and only for indexes that can be read at all.
+fn all_entries(p: &std::path::Path) -> Option<AllEntries> {
+    let c = Connection::open(p).unwrap();
+    let block = |id: i64| -> Option<Vec<u8>> {
+        c.query_row("SELECT CAST(block AS BLOB) FROM f_data WHERE id = ?", [id], |r| r.get(0)).ok()
+    };
+    let sql: String = c.query_row("SELECT lower(sql) FROM sqlite_schema WHERE name = 'f'", [], |r| r.get(0)).unwrap();
+    let none = ["detail=none", "detail='n'", "detail = none"].iter().any(|d| sql.contains(d));
+    let list = block(10)?;
+    let newer = list[4..].starts_with(&[0xff, 0, 0, 1]);
+    let mut at = if newer { 8 } else { 4 };
+    let mut next = || number(&list, &mut at);
+    let (levels, _, _) = (next(), next(), next());
+    let mut segments = vec![];
+    for _ in 0..levels {
+        let _ = next();
+        let mut level = vec![];
+        for _ in 0..next() {
+            level.push((next() as i64, next() as i64, next() as i64));
+            (0..if newer { 5 } else { 0 }).for_each(|_| _ = next());
+        }
+        // The last one of a level is the newest.
+        segments.extend(level.into_iter().rev());
+    }
+    let mut all = BTreeMap::new();
+    // A segment without any words has page 0 only, which does not exist.
+    for (id, first, last) in segments.into_iter().filter(|s| s.2 > 0) {
+        // The contents of all pages in a row, and where the words and the complete row numbers are in them.
+        let (mut data, mut words, mut rows) = (vec![], BTreeMap::new(), BTreeSet::new());
+        for no in first..=last {
+            let page = block((id << 37) + no)?;
+            let end = usize::from(page[2]) << 8 | usize::from(page[3]);
+            let row = usize::from(page[0]) << 8 | usize::from(page[1]);
+            let start = data.len();
+            if row > 0 {
+                rows.insert(start + row.checked_sub(4)?);
+            }
+            data.extend_from_slice(page.get(4..end)?);
+            let (mut at, mut place) = (end, 0);
+            while at < page.len() {
+                let first = place == 0;
+                place += number(&page, &mut at);
+                words.insert(start + place.checked_sub(4)?, first);
+            }
+        }
+        let (mut at, mut word) = (0, vec![]);
+        while at < data.len() {
+            if let Some(first) = words.get(&at) {
+                let keep = if *first { 0 } else { number(&data, &mut at) };
+                let n = number(&data, &mut at);
+                word.truncate(keep);
+                word.extend_from_slice(data.get(at..at + n)?);
+                at += n;
+                rows.insert(at);
+            }
+            let mut row = 0;
+            while at < data.len() && !words.contains_key(&at) {
+                let complete = rows.contains(&at);
+                let mut n = 0u64;
+                for i in 0..9 {
+                    let b = *data.get(at)?;
+                    at += 1;
+                    n = if i == 8 { n << 8 | u64::from(b) } else { n << 7 | u64::from(b & 0x7f) };
+                    if b < 0x80 {
+                        break;
+                    }
+                }
+                row = if complete { n as i64 } else { i64::wrapping_add(row, n as i64) };
+                let zero = |at: usize| data.get(at) == Some(&0) && !words.contains_key(&at) && !rows.contains(&at);
+                let places = if none {
+                    // One zero is for a deleted row, two are for one that came after that.
+                    let zeros = if !zero(at) { 0 } else { 1 + usize::from(zero(at + 1)) };
+                    at += zeros;
+                    if zeros == 1 { vec![] } else { vec![1] }
+                } else {
+                    let n = number(&data, &mut at) / 2;
+                    at += n;
+                    data.get(at - n..at)?.to_vec()
+                };
+                all.entry((word.clone(), row)).or_insert(places);
+            }
+        }
+    }
+    all.retain(|_, places: &mut Vec<u8>| !places.is_empty());
+    Some(all)
+}
+
+/// The words that begin on a page. `None` if they cannot be read.
+fn words_of(page: &[u8]) -> Option<Vec<Vec<u8>>> {
     let number = |at: &mut usize| number(page, at);
     let (mut at, mut word, mut place) = (usize::from(page[2]) << 8 | usize::from(page[3]), vec![], 0);
     let mut all: Vec<Vec<u8>> = vec![];
@@ -365,10 +444,10 @@ fn words_of(page: &[u8]) -> Vec<Vec<u8>> {
         let keep = if all.is_empty() { 0 } else { number(&mut from) };
         let n = number(&mut from);
         word.truncate(keep);
-        word.extend_from_slice(&page[from..from + n]);
+        word.extend_from_slice(page.get(from..from + n)?);
         all.push(word.clone());
     }
-    all
+    Some(all)
 }
 
 /// Whether a segment does not begin with a word, or an entry of `_idx` is not between the words of its page and those
@@ -402,7 +481,7 @@ fn wrong_entries(p: &std::path::Path) -> bool {
             }
             before = (segment, None);
         }
-        let words = words_of(&page);
+        let Some(words) = words_of(&page) else { return true };
         let Some(last) = words.last() else { continue };
         let Some(key) = key else { return true };
         if before.1.is_some_and(|w| w >= key) {
@@ -1020,4 +1099,88 @@ fn rows_written_again() {
         })
         .collect();
     assert!(!n.is_empty());
+}
+
+/// Large indexes are read in several parts at once. Damage in one of them can lead SQLite past the words of others.
+#[test]
+fn damage_between_the_parts() {
+    let make = |detail: &str| {
+        let t = Temp::new("parts");
+        let c = Connection::open(&t.0).unwrap();
+        c.execute_batch(&format!(
+            "CREATE VIRTUAL TABLE f USING fts5(a, detail={detail});
+             INSERT INTO f(f, rank) VALUES ('pgsz', 32);
+             WITH n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200)
+             INSERT INTO f(rowid, a) SELECT i, 'w' || (i * 7919 % 1200) || ' x' || (i % 5) FROM n;
+             INSERT INTO f(f) VALUES ('optimize')"
+        ))
+        .unwrap();
+        let pages: Vec<(i64, Vec<u8>)> = c
+            .prepare("SELECT id, block FROM f_data WHERE id > 1 << 37 AND id >> 31 & 63 = 0 ORDER BY id")
+            .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+            .unwrap();
+        drop(c);
+        (detail.to_string(), std::fs::read(&t.0).unwrap(), pages)
+    };
+    let bases = ["full", "none"].map(make);
+    assert!(bases.iter().all(|b| b.2.len() > 4 * 64));
+    let all: Vec<Count> = (0..env("FTS_ROUNDS", 300) * 4)
+        .into_par_iter()
+        .map(|i| {
+            let mut r = Rng(env("FUZZ_SEED", 1) << 32 | i);
+            let (detail, b, pages) = &bases[i as usize % 2];
+            // Mostly around the pages where a part begins.
+            let near = 64 * (1 + r.below(pages.len() / 64)) + r.below(5);
+            let no = if r.below(4) > 0 { near.saturating_sub(2).min(pages.len() - 1) } else { r.below(pages.len()) };
+            let (id, page) = &pages[no];
+            let near = |r: &mut Rng| (no + 1 + r.below(4)).min(pages.len() - 1);
+            let mut page = page.clone();
+            let t = Temp::new("parts");
+            std::fs::write(&t.0, b).unwrap();
+            let c = Connection::open(&t.0).unwrap();
+            let change = match r.below(6) {
+                0 => {
+                    // Another page is there twice, or in place of this one.
+                    let other = near(&mut r);
+                    page = pages[other].1.clone();
+                    if r.below(2) == 0 {
+                        c.execute("UPDATE f_data SET block = ? WHERE id = ?", (&pages[no].1, pages[other].0)).unwrap();
+                        format!("exchanged with {other}")
+                    } else {
+                        format!("is {other}")
+                    }
+                }
+                1 => {
+                    c.execute("DELETE FROM f_idx WHERE pgno / 2 = ?", [id & 0x7fff_ffff]).unwrap();
+                    "without its entry".to_string()
+                }
+                2 => {
+                    // The entry leads elsewhere.
+                    let other = near(&mut r) as i64 - no as i64;
+                    let sql = "UPDATE f_idx SET pgno = pgno + 2 * ? WHERE pgno / 2 = ?";
+                    let _ = c.execute(sql, [other, id & 0x7fff_ffff]);
+                    format!("entry leads {other} further")
+                }
+                _ => {
+                    let at = r.below(page.len());
+                    let old = page[at];
+                    page[at] = match r.below(3) {
+                        0 => r.below(256) as u8,
+                        1 => old.wrapping_add(1),
+                        _ => old.wrapping_sub(1),
+                    };
+                    format!("byte {at} was {old} and is {}", page[at])
+                }
+            };
+            c.execute("UPDATE f_data SET block = ? WHERE id = ?", (&page, id)).unwrap();
+            drop(c);
+            let mut n = Count::default();
+            let what = format!("detail={detail}: page {no} {change}");
+            compare(&what, &std::fs::read(&t.0).unwrap(), &mut n);
+            n
+        })
+        .collect();
+    let n = total(all);
+    eprintln!("{n:?}");
+    assert!(n.damaged as u64 > env("FTS_ROUNDS", 300), "{n:?}");
 }

@@ -186,9 +186,9 @@ SQLite could really read all rows, find them by their coordinates, delete them, 
 Full-text indexes are made with random options and a random history of changes and merges, and then something in one of
 the five tables behind them is changed. In a run with 31,418 such files, both programs called 18,942 damaged and 11,598
 sound, and this one could not check 145 completely. Another 733 were damaged only for this program, and none only for
-SQLite, whose check compares a weak checksum of the words. For 693 of the 733, SQLite itself proves the damage: it does
+SQLite, whose check compares a weak checksum of the words. For 692 of the 733, SQLite itself proves the damage: it does
 not find a word, cannot change the table, makes another index from the same text, or its check fails too once one of the
-rows named here is deleted. For the other 40, a second look at the index, written separately for the test, confirms it.
+rows named here is deleted. For the other 41, a second look at the index, written separately for the test, confirms it.
 Other tests compare 18,818 definitions of such tables, and 34,551 changes of the numbers in the list of an index's parts.
 
 **4. All combinations.** Chance rarely hits the one value that matters. So these tests leave nothing out within some
